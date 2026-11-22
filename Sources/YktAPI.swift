@@ -100,7 +100,8 @@ final class YktAPI {
               let rows = (payload["onLessonClassrooms"] ?? payload["on_lesson_classrooms"]) as? [[String: Any]]
         else { return [] }
         return rows.compactMap { row in
-            guard let id = row.string("lessonId", "lesson_id"), id.range(of: "^[0-9]{1,24}$", options: .regularExpression) != nil else { return nil }
+            let id = row.string("lessonId", "lesson_id")
+            guard id.range(of: "^[0-9]{1,24}$", options: .regularExpression) != nil else { return nil }
             let title = row.string("courseName", "className", "classroomName")
             return Lesson(id: id, title: title.isEmpty ? "课堂 \(id)" : title)
         }
