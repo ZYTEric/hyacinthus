@@ -17,6 +17,7 @@ struct ActiveLesson: Identifiable, Hashable {
 struct LessonsView: View {
     @EnvironmentObject private var app: AppState
     @State private var active: ActiveLesson?
+    @State private var geo: ActiveLesson?
     @State private var alertMessage: String?
     @State private var signingLesson: String?
 
@@ -59,18 +60,26 @@ struct LessonsView: View {
                                 Text(lesson.id)
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(Theme.onSurfaceVariant)
-                                HStack(spacing: 10) {
-                                    Button(signingLesson == lesson.id ? "签到中…" : "进入课堂") {
-                                        Task { await enter(lesson) }
-                                    }
-                                    .buttonStyle(FilledButtonStyle())
-                                    .disabled(app.busy || signingLesson != nil)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 10) {
+                                        Button(signingLesson == lesson.id ? "签到中…" : "进入课堂") {
+                                            Task { await enter(lesson) }
+                                        }
+                                        .buttonStyle(FilledButtonStyle())
+                                        .disabled(app.busy || signingLesson != nil)
 
-                                    Button("仅签到") {
-                                        Task { await signIn(lesson) }
+                                        Button("仅签到") {
+                                            Task { await signIn(lesson) }
+                                        }
+                                        .buttonStyle(TonalButtonStyle())
+                                        .disabled(app.busy || signingLesson != nil)
+
+                                        Button("位置签到") {
+                                            Task { await openGeo(lesson) }
+                                        }
+                                        .buttonStyle(TonalButtonStyle())
+                                        .disabled(app.busy || signingLesson != nil)
                                     }
-                                    .buttonStyle(TonalButtonStyle())
-                                    .disabled(app.busy || signingLesson != nil)
                                 }
                             }
                         }
@@ -94,6 +103,10 @@ struct LessonsView: View {
             .background(Theme.background)
             .navigationDestination(item: $active) { item in
                 LessonView(lesson: item.lesson, entry: item.entry, offline: false)
+                    .environmentObject(app)
+            }
+            .sheet(item: $geo) { item in
+                GeoCheckinView(lesson: item.lesson, entry: item.entry)
                     .environmentObject(app)
             }
             .task {
@@ -140,6 +153,21 @@ struct LessonsView: View {
         do {
             _ = try await YktAPI.shared.enterLesson(lesson, account: account)
             alertMessage = "签到成功"
+        } catch {
+            alertMessage = error.localizedDescription
+        }
+    }
+
+    private func openGeo(_ lesson: Lesson) async {
+        guard let account = app.active else {
+            alertMessage = "请先在设置里扫码登录"
+            return
+        }
+        signingLesson = lesson.id
+        defer { signingLesson = nil }
+        do {
+            let entry = try await YktAPI.shared.enterLesson(lesson, account: account)
+            geo = ActiveLesson(lesson: lesson, entry: entry)
         } catch {
             alertMessage = error.localizedDescription
         }

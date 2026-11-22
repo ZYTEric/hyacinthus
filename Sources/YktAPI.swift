@@ -295,6 +295,90 @@ final class YktAPI {
         }
     }
 
+    // MARK: - Location check-in
+
+    private func geoPath(_ name: String, _ entry: LessonEntry, extra: String = "") -> String {
+        var query = "lesson_id=\(entry.lessonId)&lessonId=\(entry.lessonId)"
+        if !extra.isEmpty { query += "&" + extra }
+        return "/api/v3/lesson/location-checkin/\(name)?" + query
+    }
+
+    private func geoRequest(_ path: String, _ entry: LessonEntry, _ account: Account,
+                            body: Data? = nil) -> URLRequest {
+        makeRequest(path, method: body == nil ? "GET" : "POST",
+                    cookie: account.cookie, bearer: entry.bearer,
+                    referer: site.absoluteString + "/lesson/fullscreen/v3/",
+                    body: body)
+    }
+
+    func geoState(entry: LessonEntry, account: Account) async throws -> GeoState {
+        let request = geoRequest(geoPath("teacher-state", entry), entry, account)
+        let (data, _) = try await send(request)
+        let root = (try? dictionary(data)) ?? [:]
+        let code = root.int("code", -1)
+        let message = root.string("message", "msg")
+        guard code == 0, let payload = root["data"] as? [String: Any] else {
+            return GeoState(active: false, centerLat: 0, centerLng: 0, radius: 0, endMs: 0,
+                            message: message.isEmpty ? "无法获取位置签到状态（\(code)）" : message)
+        }
+        let session = (payload["session"] as? [String: Any])
+            ?? (payload["locationCheckInSession"] as? [String: Any])
+            ?? payload
+        let lat = session.double("centerLat", "latitude", "centerLatitude")
+        let lng = session.double("centerLng", "longitude", "centerLongitude")
+        let radius = session.int("radiusM", session.int("radius", 0))
+        let endMs = session.int64("endMs", "endTime", "end_time")
+        let status = session.string("status")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let active = lat != 0 && lng != 0 && radius > 0
+            && (endMs == 0 || endMs > now)
+            && status.lowercased() != "ended"
+        return GeoState(active: active, centerLat: lat, centerLng: lng, radius: radius,
+                        endMs: endMs, message: active ? "" : "老师未开启位置签到或签到已结束")
+    }
+
+    func geoEligibility(entry: LessonEntry, account: Account) async throws -> GeoResponse {
+        let (data, http) = try await send(geoRequest(geoPath("eligibility", entry), entry, account))
+        return geoResponse(data, http)
+    }
+
+    func geoPreview(entry: LessonEntry, account: Account,
+                    lat: Double, lng: Double) async throws -> GeoResponse {
+        let extra = "lat=\(lat)&lng=\(lng)&latitude=\(lat)&longitude=\(lng)"
+        let (data, http) = try await send(geoRequest(geoPath("preview", entry, extra: extra), entry, account))
+        return geoResponse(data, http)
+    }
+
+    func geoSubmit(entry: LessonEntry, account: Account, lat: Double, lng: Double,
+                   accuracy: Double, address: String) async throws -> GeoResponse {
+        let first: [String: Any] = [
+            "lessonId": entry.lessonId, "latitude": lat, "longitude": lng,
+            "accuracy": accuracy, "address": address
+        ]
+        var result = try await sendGeoSubmit(first, entry, account)
+        if result.status == 400 || result.status == 422 {
+            let second: [String: Any] = [
+                "lesson_id": entry.lessonId, "lat": lat, "lng": lng,
+                "accuracy": accuracy, "address": address
+            ]
+            result = try await sendGeoSubmit(second, entry, account)
+        }
+        return result
+    }
+
+    private func sendGeoSubmit(_ body: [String: Any], _ entry: LessonEntry,
+                               _ account: Account) async throws -> GeoResponse {
+        let data = try JSONSerialization.data(withJSONObject: body)
+        let (responseData, http) = try await send(geoRequest(geoPath("submit", entry), entry, account, body: data))
+        return geoResponse(responseData, http)
+    }
+
+    private func geoResponse(_ data: Data, _ http: HTTPURLResponse) -> GeoResponse {
+        let root = (try? dictionary(data)) ?? [:]
+        return GeoResponse(status: http.statusCode, code: root.int("code", -1),
+                           message: root.string("message", "msg", "m"))
+    }
+
     // MARK: - Profile
 
     func userProfile(cookie: String) async throws -> (uid: String, name: String, school: String) {
@@ -422,6 +506,15 @@ extension Dictionary where Key == String, Value == Any {
             if let value = self[key] as? Int64 { return value }
             if let value = self[key] as? NSNumber { return value.int64Value }
             if let value = self[key] as? String, let parsed = Int64(value) { return parsed }
+        }
+        return 0
+    }
+
+    func double(_ keys: String...) -> Double {
+        for key in keys {
+            if let value = self[key] as? Double { return value }
+            if let value = self[key] as? NSNumber { return value.doubleValue }
+            if let value = self[key] as? String, let parsed = Double(value) { return parsed }
         }
         return 0
     }

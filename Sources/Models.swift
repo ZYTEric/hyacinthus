@@ -65,3 +65,18 @@ struct AnswerResult {
     var code: Int
     var message: String
 }
+
+struct GeoState: Equatable {
+    var active: Bool
+    var centerLat: Double
+    var centerLng: Double
+    var radius: Int
+    var endMs: Int64
+    var message: String
+}
+
+struct GeoResponse {
+    var status: Int
+    var code: Int
+    var message: String
+}
