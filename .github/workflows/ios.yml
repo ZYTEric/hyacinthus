@@ -4,10 +4,16 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
+    paths:
+      - 'ios-client/**'
+      - '.github/workflows/ios.yml'
 
 jobs:
   build:
     runs-on: macos-15
+    defaults:
+      run:
+        working-directory: ios-client
     steps:
       - uses: actions/checkout@v4
 
@@ -39,4 +45,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Hyacinthus-unsigned
-          path: Hyacinthus-unsigned.ipa
+          path: ios-client/Hyacinthus-unsigned.ipa

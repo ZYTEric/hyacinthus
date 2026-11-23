@@ -1,0 +1,105 @@
+# 风信子 · 雨课堂学生客户端
+
+一个面向学生的雨课堂（Yuketang）第三方客户端，Android 与 iOS/iPadOS 双端，纯本地直连官方接口、无中间服务器。
+
+- Android：Java + 原生 Activity，`minSdk 26 / targetSdk 35`，包名 `io.github.rainstudent`
+- iOS/iPadOS：SwiftUI，最低 iOS 17.6，Bundle ID `com.hyacinthus.rainclassroom`
+
+> 本项目仅用于个人学习与技术研究。请不要用于代签、伪造考勤等违反校纪校规的行为。
+
+## 功能
+
+| 功能 | Android | iOS |
+|---|:--:|:--:|
+| 扫码登录、多账号切换 | ✅ | ✅ |
+| 手机号 + 验证码 / 手机号 + 密码登录 | ❌ | ❌ |
+| 课堂列表、签到（`source:21`） | ✅ | ✅ |
+| 课件实时跟随（WebSocket `slidenav`） | ✅ | ✅ |
+| 课件全览、图片预缓存（12h / 约 300 张） | ✅ | ✅ |
+| 随堂答题：单选 / 多选 / 填空 / 主观 | ✅ | ✅ |
+| 超时补交（`/problem/retry`） | ✅ | ✅ |
+| 位置签到（经纬度 + 范围校验） | ✅ | ✅ |
+| 课件导出 PDF | ✅ | ✅ |
+| 离线查看已缓存课件 | ✅ | ✅ |
+
+手机号登录未实现：官方登录页使用腾讯验证码，在普通 WebView 中白屏/被裁切，故入口已隐藏。
+另有若干工小湖（参考客户端）的实验性功能（如「规避随堂点名」）在对方侧也仅处于「研发中」，本项目未实现。
+
+## 目录结构
+
+```
+android-client/   Android 源码、构建脚本（javac + d8 + aapt2，无需 Gradle）
+ios-client/       iOS SwiftUI 工程（XcodeGen），含 Info.plist 配置
+notes/            交接文档、协议记录、实验与测试报告
+scripts/          逆向/抓包/探测脚本（Python、Node）
+artifacts/        已构建的 APK 与未签名 IPA
+.github/          GitHub Actions（iOS 未签名 IPA 构建）
+```
+
+以下内容不随仓库分发，仅保存在本地：
+
+- `reverse/`：官方客户端与参考 APK、提取代码（体积大、含第三方代码）
+- `tools/`、`toolchain/`：frida、Android SDK 等本机工具链
+- `风信子应用签名/`、`notes/secrets.local.md`：发布证书与账号会话
+
+## 构建
+
+### Android（Windows）
+
+工具链：Android SDK（`build-tools/35.0.0` + `platforms/android-35`）+ JDK 17。
+
+```powershell
+cd android-client
+.\build-debug.ps1 -Sdk 'd:\Yuketang-Tools\toolchain\AndroidSdk'
+
+.\build-release.ps1 -Sdk 'd:\Yuketang-Tools\toolchain\AndroidSdk' `
+  -Keystore '<你的>.jks' -StorePass '<密码>' -KeyAlias 'hyacinthus'
+```
+
+产物：`android-client/app/build/rainstudent-debug.apk` 或 `hyacinthus-release.apk`。
+
+### iOS（macOS）
+
+需要 Xcode 15+ 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)。
+
+```bash
+cd ios-client
+xcodegen generate
+xcodebuild -project Hyacinthus.xcodeproj -scheme Hyacinthus \
+  -sdk iphoneos -configuration Release -derivedDataPath build \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+mkdir -p Payload && cp -R build/Build/Products/Release-iphoneos/Hyacinthus.app Payload/
+zip -qr Hyacinthus-unsigned.ipa Payload
+```
+
+CI：推送到 `main` 后，`.github/workflows/ios.yml` 会在 macOS runner 上自动产出
+`Hyacinthus-unsigned.ipa` artifact。真机安装需自行签名（见下）。
+
+## 安装
+
+- Android：直接安装 `artifacts/风信子-1.0.1-release.apk`。
+- iOS：未签名 IPA 需用 [Sideloadly](https://sideloadly.io/) / AltStore 配合免费 Apple ID 自签；
+  免费签名 7 天有效、最多 3 个 App，到期重新签名即可，本地数据不会丢失。
+
+## 协议与实现要点
+
+- 签到：`POST /api/v3/lesson/checkin`（`{"lessonId","source":21,"joinIfNotIn":true}`），响应头 `Set-Auth`
+- 课堂列表：`GET /api/v3/classroom/on-lesson`
+- 课件：`GET /api/v3/lesson/presentation/fetch?presentation_id=`
+- 答题：`POST /api/v3/lesson/problem/answer`，失败走 `/api/v3/lesson/problem/retry`
+- 位置签到：`/api/v3/lesson/location-checkin/{teacher-state,eligibility,preview,submit}`
+- WebSocket：`wss://www.yuketang.cn/wsapp/`，`hello` / `xintiao`(30s) / `slidenav`
+- 必需 Cookie：`sessionid`、`sid`、`csrftoken`、`django_language`
+
+更完整的记录见 [`notes/HANDOVER-2026-11-22.md`](notes/HANDOVER-2026-11-22.md)。
+
+## 已知限制
+
+- `lesson_info_v2` 对部分课堂返回 500，课件需等教师开始放映后由 WebSocket 下发
+- 位置签到的服务端字段由抓包反推，未在教师真实开启时完整验证
+- iOS 端尚未在真机上完成全流程验证
+- 未实现手机号登录；无课表功能
+
+## 许可
+
+未附带开源许可证，未经作者许可请勿转载或分发。
