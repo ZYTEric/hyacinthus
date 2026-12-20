@@ -157,20 +157,28 @@ struct LessonView: View {
 
     @ViewBuilder
     private func controls(columns: Int) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             // iOS 26+ 每个操作按钮直接使用系统 Liquid Glass（可交互），不再套一层毛玻璃底板。
             controlGrid(columns: columns)
                 .padding(.horizontal, 14)
         } else {
-            controlGrid(columns: columns)
-                .padding(10)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                )
-                .padding(.horizontal, 14)
+            legacyControls(columns: columns)
         }
+        #else
+        legacyControls(columns: columns)
+        #endif
+    }
+
+    private func legacyControls(columns: Int) -> some View {
+        controlGrid(columns: columns)
+            .padding(10)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+            )
+            .padding(.horizontal, 14)
     }
 
     private func controlGrid(columns: Int) -> some View {
@@ -223,6 +231,7 @@ struct LessonView: View {
     @ViewBuilder
     private func action(_ title: String, enabled: Bool = true,
                         perform: @escaping () -> Void) -> some View {
+        #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             Button {
                 showChrome()
@@ -241,25 +250,33 @@ struct LessonView: View {
                          in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .disabled(!enabled)
         } else {
-            Button {
-                showChrome()
-                perform()
-            } label: {
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .background(Color.white.opacity(enabled ? 0.12 : 0.05),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(.white.opacity(enabled ? 0.95 : 0.35))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.white.opacity(enabled ? 0.14 : 0.06), lineWidth: 0.5)
-                    )
-            }
-            .disabled(!enabled)
+            legacyActionButton(title, enabled: enabled, perform: perform)
         }
+        #else
+        legacyActionButton(title, enabled: enabled, perform: perform)
+        #endif
+    }
+
+    private func legacyActionButton(_ title: String, enabled: Bool,
+                                    perform: @escaping () -> Void) -> some View {
+        Button {
+            showChrome()
+            perform()
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, minHeight: 38)
+                .background(Color.white.opacity(enabled ? 0.12 : 0.05),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .foregroundStyle(.white.opacity(enabled ? 0.95 : 0.35))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.white.opacity(enabled ? 0.14 : 0.06), lineWidth: 0.5)
+                )
+        }
+        .disabled(!enabled)
     }
 
     // MARK: - 工具栏显隐
