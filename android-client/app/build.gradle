@@ -7,6 +7,8 @@ def keystore = new Properties()
 if (keystoreFile.exists()) {
     keystoreFile.withInputStream { keystore.load(it) }
 }
+def cloudDomain = keystore.getProperty('cloudDomain', '')
+def cloudFallback = keystore.getProperty('cloudFallback', '')
 
 android {
     namespace 'io.github.rainstudent'
@@ -18,13 +20,36 @@ android {
         targetSdk 35
         versionCode 6
         versionName '1.1.3'
-        buildConfigField 'String', 'CLOUD_DOMAIN', '""'
-        buildConfigField 'String', 'CLOUD_FALLBACK', '""'
-        buildConfigField 'boolean', 'CLOUD_BUILTIN', 'false'
-        buildConfigField 'boolean', 'STANDALONE', 'true'
     }
     buildFeatures {
         buildConfig true
+    }
+    flavorDimensions 'dist'
+    productFlavors {
+        // 内置服务地址（可选）：在本地 keystore.properties 配置 cloudDomain 后构建
+        full {
+            dimension 'dist'
+            buildConfigField 'String', 'CLOUD_DOMAIN', '"' + cloudDomain + '"'
+            buildConfigField 'String', 'CLOUD_FALLBACK', '"' + cloudFallback + '"'
+            buildConfigField 'boolean', 'CLOUD_BUILTIN', 'true'
+            buildConfigField 'boolean', 'STANDALONE', 'false'
+        }
+        // 开源自建版：不内置任何服务地址，用户在设置中填写自己的服务地址
+        oss {
+            dimension 'dist'
+            buildConfigField 'String', 'CLOUD_DOMAIN', '""'
+            buildConfigField 'String', 'CLOUD_FALLBACK', '""'
+            buildConfigField 'boolean', 'CLOUD_BUILTIN', 'false'
+            buildConfigField 'boolean', 'STANDALONE', 'false'
+        }
+        // 单机版：完全移除云端共享、遥测、云端 AI 与服务器配置，仅保留本机功能
+        standalone {
+            dimension 'dist'
+            buildConfigField 'String', 'CLOUD_DOMAIN', '""'
+            buildConfigField 'String', 'CLOUD_FALLBACK', '""'
+            buildConfigField 'boolean', 'CLOUD_BUILTIN', 'false'
+            buildConfigField 'boolean', 'STANDALONE', 'true'
+        }
     }
     signingConfigs {
         release {

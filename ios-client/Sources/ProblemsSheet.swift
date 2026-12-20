@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ProblemsSheet: View {
     let problems: [Problem]
@@ -13,6 +14,8 @@ struct ProblemsSheet: View {
     @State private var texts: [String: String] = [:]
     @State private var results: [String: String] = [:]
     @State private var submitting: String?
+    @State private var aiBusy: String?
+    @State private var aiMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -32,6 +35,14 @@ struct ProblemsSheet: View {
             .background(Theme.background)
             .navigationTitle("待答题目")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("AI 辅助 · 仅供参考", isPresented: Binding(
+                get: { aiMessage != nil },
+                set: { if !$0 { aiMessage = nil } }
+            )) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text(aiMessage ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { dismiss() }
@@ -90,6 +101,12 @@ struct ProblemsSheet: View {
                 }
 
                 HStack {
+                    Button(aiBusy == problem.id ? "AI 作答中…" : "AI辅助") {
+                        askAi(problem)
+                    }
+                    .buttonStyle(TonalButtonStyle())
+                    .disabled(aiBusy != nil || submitting != nil)
+
                     Button(submitting == problem.id ? "提交中…" : "提交") {
                         submit(problem)
                     }
@@ -172,6 +189,67 @@ struct ProblemsSheet: View {
         )
     }
 
+    /// 用云端 AI 给出推荐答案并回填；结果仅供参考。
+    private func askAi(_ problem: Problem) {
+        guard CloudClient.shared.consentAgreed(account.uid),
+              CloudClient.shared.registered(account.uid) else {
+            results[problem.id] = "请先在设置开启云端共享"
+            return
+        }
+        aiBusy = problem.id
+        let options = problem.options.map { plainText($0.text, limit: 300) }
+        let question = plainText(problem.body, limit: 4000)
+        Task {
+            do {
+                let hasOptionText = options.contains {
+                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                // 纯图片题干，或非文本题的选项只印在图片里时，把整页课件图交给云端 AI。
+                let imageQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (problem.type < 4 && !hasOptionText)
+                var image = ""
+                if imageQuestion, !problem.cover.isEmpty,
+                   let picture = try? await SlideCache.shared.image(for: problem.cover) {
+                    image = AiImageEncoder.dataURL(picture) ?? ""
+                }
+                let answer = try await CloudClient.shared.aiAnswer(
+                    uid: account.uid,
+                    question: question,
+                    options: options,
+                    type: problem.typeLabel,
+                    imageBase64: image,
+                    lessonId: entry.lessonId)
+                await MainActor.run {
+                    aiBusy = nil
+                    apply(answer, to: problem)
+                }
+            } catch {
+                await MainActor.run {
+                    aiBusy = nil
+                    results[problem.id] = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func apply(_ answer: AiAnswer, to problem: Problem) {
+        let choice = answer.choice.trimmingCharacters(in: .whitespaces).uppercased()
+        if problem.type >= 4 {
+            if !answer.text.isEmpty { texts[problem.id] = answer.text.trimmingCharacters(in: .whitespaces) }
+        } else {
+            var picked: Set<String> = []
+            if !choice.isEmpty { picked.insert(choice) }
+            if problem.type == 2 {
+                for alt in answer.alternatives {
+                    let label = alt.trimmingCharacters(in: .whitespaces).uppercased()
+                    if !label.isEmpty { picked.insert(label) }
+                }
+            }
+            selections[problem.id] = picked
+        }
+        aiMessage = answer.explain.isEmpty ? "AI 没有返回解析。" : answer.explain
+    }
+
     private func submit(_ problem: Problem) {
         submitting = problem.id
         let labels = Array(selections[problem.id] ?? []).sorted()
@@ -192,5 +270,49 @@ struct ProblemsSheet: View {
                 }
             }
         }
+    }
+
+    /// 富文本题干转纯文本，与 Android LessonView.plainText 对齐。
+    private func plainText(_ html: String, limit: Int) -> String {
+        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let clipped = html.count > limit ? String(html.prefix(limit)) : html
+        var text = clipped
+            .replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)</p\\s*>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let entities = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
+                        ("&#39;", "'"), ("&apos;", "'"), ("&amp;", "&")]
+        for (entity, value) in entities {
+            text = text.replacingOccurrences(of: entity, with: value)
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// 整图上传：最长边压到 1280，JPEG 从 75 逐级降质直到不超过 512 KB。
+private enum AiImageEncoder {
+    static func dataURL(_ source: UIImage) -> String? {
+        let maxEdge: CGFloat = 1280
+        let longest = max(source.size.width, source.size.height) * source.scale
+        var prepared = source
+        if longest > maxEdge, longest > 0 {
+            let scale = maxEdge / longest
+            let size = CGSize(width: max(1, (source.size.width * source.scale * scale).rounded()),
+                              height: max(1, (source.size.height * source.scale * scale).rounded()))
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1
+            format.opaque = true
+            prepared = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                source.draw(in: CGRect(origin: .zero, size: size))
+            }
+        }
+        var quality = 75
+        var data = prepared.jpegData(compressionQuality: CGFloat(quality) / 100)
+        while let current = data, current.count > 512 * 1024, quality > 40 {
+            quality -= 10
+            data = prepared.jpegData(compressionQuality: CGFloat(quality) / 100)
+        }
+        guard let final = data else { return nil }
+        return "data:image/jpeg;base64," + final.base64EncodedString()
     }
 }

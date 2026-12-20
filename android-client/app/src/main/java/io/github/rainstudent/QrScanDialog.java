@@ -57,6 +57,9 @@ final class QrScanDialog {
     }
 
     private static final String QR_PATH = "/api/v3/lesson/check-in/dynamic-qr-code";
+    private static final int MAX_QR_ROUNDS = 6;
+    /** 同一批未签账号连续扫满 3 轮仍未签上即熔断，避免被异常账号拖住。 */
+    private static final int FUSE_ROUNDS = 3;
 
     private final Activity activity;
     private final String site;
@@ -80,10 +83,15 @@ final class QrScanDialog {
     private ProcessCameraProvider provider;
     private Camera camera;
     private volatile boolean busy;
+    private volatile boolean fused;
     private volatile boolean scanned;
+    private volatile boolean enterOnClose;
     private volatile long lastDecode;
     private volatile String lessonId;
     private volatile String lastQr = "";
+    /** 30 秒扫码中继窗口；为空表示这一轮还没开窗。 */
+    private volatile String windowId;
+    private int qrRounds;
 
     static QrScanDialog show(Activity activity, String site, String classroomId, String poolId,
                              OnDone onDone, Runnable onPatrol) {
@@ -279,7 +287,7 @@ final class QrScanDialog {
     }
 
     private void analyze(ImageProxy image) {
-        if (busy) {
+        if (busy || fused) {
             image.close();
             return;
         }
@@ -321,31 +329,210 @@ final class QrScanDialog {
     }
 
     private void onQr(String value) {
-        if (!value.contains(QR_PATH) || busy || value.equals(lastQr)) return;
+        if (!value.contains(QR_PATH) || busy || fused || value.equals(lastQr)) return;
         lastQr = value;
         scanned = true;
         busy = true;
         setStatus("签到中…");
+        long scanAt = System.currentTimeMillis();
         String qr = value;
         worker.execute(() -> {
-            // 单机版没有云端共享：扫到动态码后直接用本机账号完成 ticket 校验与签到。
-            LessonSession.Entry local = null;
-            try {
-                local = RainClassroom.joinByDynamicQr(
-                        activity.getApplicationContext(), site, qr);
-            } catch (Exception e) {
-                Log.d("QrScan", "local join failed: " + e.getMessage());
+            if (BuildConfig.STANDALONE) {
+                // 单机版没有云端共享：扫到动态码后直接用本机账号完成 ticket 校验与签到。
+                LessonSession.Entry local = null;
+                try {
+                    local = RainClassroom.joinByDynamicQr(
+                            activity.getApplicationContext(), site, qr);
+                } catch (Exception e) {
+                    Log.d("QrScan", "local join failed: " + e.getMessage());
+                }
+                final LessonSession.Entry entry = local;
+                main.post(() -> {
+                    if (!dialog.isShowing()) return;
+                    if (entry != null) {
+                        lessonId = entry.lessonId;
+                        status.setText("扫码完成");
+                        dismissThenDone(entry.lessonId);
+                    } else {
+                        busy = false;
+                        status.setText("签到失败，请对准屏幕重试");
+                    }
+                });
+                return;
             }
-            final LessonSession.Entry entry = local;
+            // 第一次扫码开窗，之后每次二维码刷新都推进同一个 30 秒窗口，
+            // 让云端用新码继续补签尚未签到的账号。
+            Cloud.ScanWindow win = null;
+            for (int attempt = 0; attempt < 2 && win == null; attempt++) {
+                try {
+                    win = windowId == null
+                            ? Cloud.startScanWindow(activity.getApplicationContext(),
+                                    session.userId(), classroomId, poolId, qr)
+                            : Cloud.pushScanWindow(activity.getApplicationContext(),
+                                    session.userId(), windowId, qr);
+                } catch (Exception e) {
+                    Log.d("QrScan", "window upload failed(" + attempt + "): " + e.getMessage());
+                    // 窗口可能刚好过期：清掉 ID 后重开一个，别让这一轮白扫。
+                    windowId = null;
+                }
+            }
+            if (win != null) windowId = win.sessionId();
+            // 本机账号没进云端代签池时，服务端不会给它签，必须自己直接签；
+            // 必须在轮询前立刻签，否则会拖过二维码 8 秒有效期。
+            // 云端仍会按课堂池给其他账号代签，保证「一人扫码，全课堂受益」。
+            if (!Cloud.registered(activity.getApplicationContext(), session.userId())) {
+                try {
+                    LessonSession.Entry local = RainClassroom.joinByDynamicQr(
+                            activity.getApplicationContext(), site, qr);
+                    if (local != null) lessonId = local.lessonId;
+                } catch (Exception e) {
+                    Log.d("QrScan", "local join failed: " + e.getMessage());
+                }
+            }
+            if (win != null) {
+                for (int i = 0; i < 8; i++) {
+                    if (win.expiresInMs() <= 0 || !win.running()) break;
+                    try {
+                        Thread.sleep(400);
+                        win = Cloud.scanWindow(activity.getApplicationContext(),
+                                session.userId(), win.sessionId());
+                    } catch (Exception e) {
+                        break;
+                    }
+                }
+            }
+            Cloud.Checkin mine = null;
+            try {
+                mine = Cloud.lastCheckin(activity.getApplicationContext(), session.userId());
+            } catch (Exception ignored) {
+                // 云端状态未知
+            }
+            boolean selfOk = mine != null && (mine.ok() || mine.ignored())
+                    && mine.at() >= scanAt - 120_000L;
+            if (mine != null && mine.at() >= scanAt - 120_000L
+                    && mine.lessonId() != null && !mine.lessonId().trim().isEmpty()) {
+                // 巡课已签到等情况下云端的本机签到可能不是 ok，但仍带着解析得到的课堂号，
+                // 扫码完成后据此进入课堂即可。
+                lessonId = mine.lessonId();
+            }
+
+            int total = win == null ? 0 : win.total();
+            int remaining = win == null ? -1 : win.remaining();
+            boolean allDone = win != null && !win.running() && (total == 0 || remaining <= 0);
+            if (allDone) {
+                String doneId = lessonId == null || lessonId.trim().isEmpty()
+                        ? classroomId : lessonId;
+                main.post(() -> {
+                    if (!dialog.isShowing()) return;
+                    status.setText("扫码完成");
+                    dismissThenDone(doneId);
+                });
+                return;
+            }
+
+            if (win == null) {
+                // 已经本机签过（未注册账号的即时补签）：直接完成，不再重复入课。
+                if (lessonId != null) {
+                    String doneId = lessonId;
+                    main.post(() -> {
+                        if (!dialog.isShowing()) return;
+                        status.setText("扫码完成");
+                        dismissThenDone(doneId);
+                    });
+                    return;
+                }
+                // 云端不可用或窗口查询失败：本机兜底签到
+                LessonSession.Entry local = null;
+                try {
+                    local = RainClassroom.joinByDynamicQr(activity.getApplicationContext(), site, qr);
+                } catch (Exception e) {
+                    Log.d("QrScan", "local join failed: " + e.getMessage());
+                }
+                if (local != null) {
+                    lessonId = local.lessonId;
+                    String doneId = local.lessonId;
+                    main.post(() -> {
+                        if (!dialog.isShowing()) return;
+                        status.setText("扫码完成");
+                        dismissThenDone(doneId);
+                    });
+                    return;
+                }
+                main.post(() -> {
+                    if (!dialog.isShowing()) return;
+                    busy = false;
+                    status.setText("服务暂不可用，请重试或使用巡课签到");
+                });
+                return;
+            }
+
+            // 窗口仍开着且还有账号没签上：继续对准屏幕，等老师二维码轮换后用新码补签。
+            qrRounds++;
+            boolean canRetry = win.expiresInMs() > 0 && qrRounds < MAX_QR_ROUNDS;
+            // 同一个未签账号已经跟着这 3 轮二维码全部尝试过仍未签上：不再等待，直接熔断。
+            boolean tailFused = qrRounds >= FUSE_ROUNDS;
+            if (tailFused) {
+                fused = true;
+                if (windowId != null) {
+                    try {
+                        Cloud.closeScanWindow(activity.getApplicationContext(),
+                                session.userId(), windowId);
+                    } catch (Exception e) {
+                        Log.d("QrScan", "close window failed: " + e.getMessage());
+                    }
+                    windowId = null;
+                }
+                if (selfOk) {
+                    String doneId = lessonId == null || lessonId.trim().isEmpty()
+                            ? classroomId : lessonId;
+                    main.post(() -> {
+                        if (!dialog.isShowing()) return;
+                        status.setText("扫码完成");
+                        dismissThenDone(doneId);
+                    });
+                    return;
+                }
+                if (SignPrefs.patrol(activity, session.userId())) {
+                    main.post(() -> {
+                        if (!dialog.isShowing()) return;
+                        status.setText("正在通过巡课签到入课…");
+                    });
+                    try {
+                        LessonSession.Entry entry = RainClassroom.checkInByPatrol(
+                                activity.getApplicationContext(), site, classroomId);
+                        String doneId = entry != null && entry.lessonId != null
+                                && !entry.lessonId.trim().isEmpty()
+                                ? entry.lessonId : classroomId;
+                        lessonId = doneId;
+                        main.post(() -> {
+                            if (!dialog.isShowing()) return;
+                            status.setText("已通过巡课签到入课");
+                            dismissThenDone(doneId);
+                        });
+                        return;
+                    } catch (Exception e) {
+                        Log.d("QrScan", "patrol fallback failed: " + e.getMessage());
+                    }
+                }
+                main.post(() -> {
+                    if (!dialog.isShowing()) return;
+                    busy = false;
+                    enterOnClose = true;
+                    status.setText("扫码窗口已关闭，可进入课堂");
+                    close.setText("进入课堂");
+                });
+                return;
+            }
+
             main.post(() -> {
                 if (!dialog.isShowing()) return;
-                if (entry != null) {
-                    lessonId = entry.lessonId;
-                    status.setText("扫码完成");
-                    dismissThenDone(entry.lessonId);
-                } else {
-                    busy = false;
-                    status.setText("签到失败，请对准屏幕重试");
+                busy = false;
+                status.setText(canRetry
+                        ? "已识别二维码，请继续对准屏幕等待下一张"
+                        : "本轮扫码已结束，可进入课堂");
+                if (!canRetry) {
+                    enterOnClose = true;
+                    close.setText("进入课堂");
                 }
             });
         });
@@ -359,7 +546,10 @@ final class QrScanDialog {
     }
 
     private void close() {
+        String id = lessonId;
+        if (enterOnClose && (id == null || id.trim().isEmpty())) id = classroomId;
         dialog.dismiss();
+        if (id != null && !id.trim().isEmpty() && onDone != null) onDone.run(id);
     }
 
     private void patrol() {

@@ -537,6 +537,12 @@ struct LessonView: View {
             status = "老师已结束课件放映"
         case "lessonfinished":
             status = "课堂已结束"
+            if let account = app.active {
+                Task {
+                    await CloudClient.shared.reportLessonEnd(uid: account.uid,
+                                                             lessonId: entry.lessonId)
+                }
+            }
         default:
             break
         }

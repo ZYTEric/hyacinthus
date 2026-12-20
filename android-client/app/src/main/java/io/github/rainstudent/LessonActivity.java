@@ -737,7 +737,23 @@ public final class LessonActivity extends Activity {
                     : event.optJSONObject("remark").optString("prob", ""));
             case "showfinished", "presentationoff", "presentationstop" ->
                     runOnUiThread(() -> status.setText("老师已结束课件放映"));
-            case "lessonfinished" -> runOnUiThread(() -> status.setText("课堂已结束"));
+            case "lessonfinished" -> {
+                runOnUiThread(() -> status.setText("课堂已结束"));
+                if (!BuildConfig.STANDALONE) {
+                    YktLogin.Session session = YktLogin.load(this);
+                    String endedLesson = lessonId;
+                    if (session != null && endedLesson != null) {
+                        io.execute(() -> {
+                            try {
+                                Cloud.reportLessonEnd(getApplicationContext(),
+                                        session.userId(), endedLesson);
+                            } catch (IOException ignored) {
+                                // 离线时由服务端定时回收
+                            }
+                        });
+                    }
+                }
+            }
             default -> {
             }
         }
@@ -1378,6 +1394,10 @@ public final class LessonActivity extends Activity {
         CardBinding binding = new CardBinding(radio, input, countdown, state, submit);
         binding.boxes.addAll(boxes);
         cards.put(problem.id(), binding);
+        if (!BuildConfig.STANDALONE) {
+            Button ai = ui.text(this, "AI辅助", () -> askAi(problem, binding));
+            footer.addView(ai, footer.getChildCount() - 1);
+        }
         submit.setOnClickListener(view -> submitCard(problem, binding));
         problemCards.addView(card);
         if (problemTitle != null) {
@@ -1436,6 +1456,119 @@ public final class LessonActivity extends Activity {
             return Html.fromHtml(value, Html.FROM_HTML_MODE_LEGACY).toString();
         } catch (Throwable error) {
             return value;
+        }
+    }
+
+    /** 用云端 AI 给出推荐答案并回填到卡片；结果仅供参考。 */
+    private void askAi(LessonSession.Problem problem, CardBinding binding) {
+        YktLogin.Session session = YktLogin.load(this);
+        if (session == null || !Cloud.consentAgreed(this, session.userId())
+                || !Cloud.registered(this, session.userId())) {
+            Toast.makeText(this, "请先在设置开启云端共享", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        binding.status.setText("AI 正在作答…");
+        submit(() -> {
+            try {
+                List<String> options = new ArrayList<>();
+                for (LessonSession.Option option : problem.options()) {
+                    options.add(option.text() == null ? "" : plainText(option.text(), 300));
+                }
+                String question = plainText(problem.body(), 4000);
+                String image = "";
+                // 题干为空，或选择题的选项只印在图片里时，直接把整页图片交给搜题酱。
+                boolean imageQuestion = question.trim().isEmpty()
+                        || (!problem.isText() && options.isEmpty());
+                if (imageQuestion && !problem.coverUrl().trim().isEmpty()) {
+                    Bitmap bitmap = SlidePdf.load(getApplicationContext(),
+                            Uri.parse(problem.coverUrl()));
+                    try {
+                        image = toDataUrl(bitmap);
+                    } finally {
+                        bitmap.recycle();
+                    }
+                }
+                Cloud.Answer answer = Cloud.answer(getApplicationContext(), session.userId(),
+                        question, options, problem.typeName(), image, lessonId);
+                runOnUiThread(() -> applyAiAnswer(problem, binding, answer));
+            } catch (IOException | RuntimeException e) {
+                String message = e.getMessage() == null ? "AI 请求失败" : e.getMessage();
+                runOnUiThread(() -> {
+                    if (leaving || isFinishing() || isDestroyed()) return;
+                    binding.status.setText(message);
+                });
+            }
+        });
+    }
+
+    private void applyAiAnswer(LessonSession.Problem problem, CardBinding binding, Cloud.Answer answer) {
+        if (leaving || isFinishing() || isDestroyed()) return;
+        String choice = answer.choice() == null ? "" : answer.choice().trim().toUpperCase(Locale.ROOT);
+        List<String> picks = new ArrayList<>();
+        if (!choice.isEmpty()) picks.add(choice);
+        for (String alt : answer.alternatives()) {
+            if (alt != null && !alt.trim().isEmpty()) picks.add(alt.trim().toUpperCase(Locale.ROOT));
+        }
+        for (String pick : picks) selectOption(problem, binding, pick, pick.equals(choice));
+        if (problem.isText() && answer.text() != null && !answer.text().trim().isEmpty()) {
+            binding.input.setText(answer.text().trim());
+        }
+        binding.status.setText(choice.isEmpty() ? "AI 已填入答案" : "AI 推荐 " + choice);
+        String message = answer.explain() == null || answer.explain().trim().isEmpty()
+                ? "AI 没有返回解析。" : answer.explain();
+        new AlertDialog.Builder(this).setTitle("AI 辅助 · 仅供参考")
+                .setMessage(message)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    private void selectOption(LessonSession.Problem problem, CardBinding binding,
+                              String label, boolean recommended) {
+        if (problem.isMultiple()) {
+            for (CheckBox box : binding.boxes) {
+                if (!label.equals(box.getTag())) continue;
+                box.setChecked(true);
+                if (recommended && !box.getText().toString().contains("（AI推荐）")) {
+                    box.setText(box.getText() + "（AI推荐）");
+                }
+            }
+            return;
+        }
+        if (binding.radio == null) return;
+        for (int i = 0; i < binding.radio.getChildCount(); i++) {
+            View child = binding.radio.getChildAt(i);
+            if (!(child instanceof RadioButton) || !label.equals(child.getTag())) continue;
+            RadioButton button = (RadioButton) child;
+            button.setChecked(true);
+            if (recommended && !button.getText().toString().contains("（AI推荐）")) {
+                button.setText(button.getText() + "（AI推荐）");
+            }
+        }
+    }
+
+    /** 搜题酱整图上传：限制边长与体积，保证请求体不超过云端 1 MB 限制。 */
+    private static String toDataUrl(Bitmap source) {
+        int edge = 1280;
+        float scale = Math.min(1f,
+                edge / (float) Math.max(source.getWidth(), source.getHeight()));
+        Bitmap prepared = scale < 1f
+                ? Bitmap.createScaledBitmap(source,
+                        Math.max(1, Math.round(source.getWidth() * scale)),
+                        Math.max(1, Math.round(source.getHeight() * scale)), true)
+                : source;
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            int quality = 75;
+            prepared.compress(Bitmap.CompressFormat.JPEG, quality, out);
+            while (out.size() > 512 * 1024 && quality > 40) {
+                out.reset();
+                quality -= 10;
+                prepared.compress(Bitmap.CompressFormat.JPEG, quality, out);
+            }
+            return "data:image/jpeg;base64,"
+                    + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        } finally {
+            if (prepared != source) prepared.recycle();
         }
     }
 

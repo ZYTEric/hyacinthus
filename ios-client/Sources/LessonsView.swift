@@ -25,11 +25,18 @@ struct LessonsView: View {
     @State private var scanStatus = "对准屏幕上的动态二维码"
     @State private var scanning = false
     @State private var lastScannedCode = ""
+    @State private var qrRounds = 0
+    @State private var checkedInLesson: Lesson?
     @State private var pendingPatrolLesson: Lesson?
     /// 普通签到成功后提示「仍要扫码签到」。
     @State private var checkinResultLesson: Lesson?
     /// 巡课签到成功后提示「进入课堂 / 仍要扫码签到」。
     @State private var patrolResult: ActiveLesson?
+    /// 30 秒扫码中继窗口；为空表示这一轮还没开窗。
+    @State private var windowId = ""
+    private let maxQrRounds = 6
+    /// 同一个未签账号连续扫满 3 轮仍未签上即熔断，避免被异常账号拖住。
+    private let fuseRounds = 3
 
     var body: some View {
         NavigationStack {
@@ -127,6 +134,18 @@ struct LessonsView: View {
                                   scanTarget = nil
                                   pendingPatrolLesson = lesson
                               })
+            }
+            // iPad 上 confirmationDialog 会退化成顶部一条很窄的气泡，这里统一用 alert。
+            .alert("已签到", isPresented: Binding(
+                get: { checkedInLesson != nil },
+                set: { if !$0 { checkedInLesson = nil } }
+            )) {
+                Button("仍要扫码签到") {
+                    if let lesson = checkedInLesson { openScan(lesson) }
+                }
+                Button("知道了", role: .cancel) { checkedInLesson = nil }
+            } message: {
+                Text("云端已为当前账号完成签到。")
             }
             .alert("签到结果", isPresented: Binding(
                 get: { checkinResultLesson != nil },
@@ -251,6 +270,12 @@ struct LessonsView: View {
         }
         signingLesson = lesson.id
         defer { signingLesson = nil }
+        if let checkin = try? await CloudClient.shared.lastCheckin(uid: account.uid),
+           checkin.ok, checkin.classroomId == lesson.id,
+           Date().timeIntervalSince1970 * 1000 - Double(checkin.at) < 15 * 60 * 1000 {
+            checkedInLesson = lesson
+            return
+        }
         do {
             _ = try await YktAPI.shared.enterLesson(lesson, account: account)
             checkinResultLesson = lesson
@@ -265,8 +290,13 @@ struct LessonsView: View {
         scanEntry = nil
         scanning = false
         lastScannedCode = ""
+        qrRounds = 0
+        windowId = ""
         scanStatus = "对准屏幕上的动态二维码"
         scanTarget = lesson
+        // 在打开取景框之前预同步课堂池：动态码只有约 8 秒有效，
+        // 绝不能等到扫到码之后再发同步请求，否则会白白耗掉有效窗口。
+        Task { await app.presync(lesson) }
     }
 
     private func closeScan() {
@@ -288,19 +318,112 @@ struct LessonsView: View {
         lastScannedCode = code
         scanning = true
         scanStatus = "签到中…"
+        let openId = windowId
+        let scanStarted = Date().timeIntervalSince1970 * 1000
         Task {
-            do {
-                let entry = try await YktAPI.shared.joinByDynamicQr(account: account, qrContent: code)
-                await MainActor.run {
-                    scanEntry = entry
+            let uid = account.uid
+            let registered = CloudClient.shared.registered(uid)
+            // 第一次扫码开窗，之后每次二维码刷新都推进同一个 30 秒窗口，
+            // 让云端用新码继续补签尚未签到的账号。
+            var window: CloudScanWindow?
+            var sessionId = openId
+            for attempt in 0..<2 where window == nil {
+                do {
+                    if sessionId.isEmpty {
+                        let result = try await CloudClient.shared.startScanWindow(
+                            uid: uid, classroomId: lesson.id, poolId: lesson.classroomId,
+                            qrContent: code)
+                        window = result.window
+                        sessionId = result.window.sessionId
+                    } else {
+                        let result = try await CloudClient.shared.pushScanWindow(
+                            uid: uid, sessionId: sessionId, qrContent: code)
+                        window = result.window
+                        sessionId = result.window.sessionId
+                    }
+                } catch {
+                    // 窗口可能刚好过期：清掉 ID 后重开一个，别让这一轮白扫。
+                    if attempt == 0 { sessionId = "" }
+                }
+            }
+            // 本机账号没进云端代签池时，服务端不会给它签，必须自己直接签；
+            // 必须在轮询前立刻签，否则会拖过二维码 8 秒有效期。
+            var localEntry: LessonEntry?
+            if !registered {
+                localEntry = try? await YktAPI.shared.joinByDynamicQr(account: account, qrContent: code)
+            }
+            if var current = window {
+                for _ in 0..<8 {
+                    // 最近一次云端任务还在跑时不提前判断完成，等它把今轮账号结算完。
+                    if current.expiresInMs <= 0 || !current.running { break }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    guard let next = try? await CloudClient.shared.scanWindow(
+                        uid: uid, sessionId: current.sessionId) else { break }
+                    current = next
+                }
+                window = current
+            }
+            let total = window?.total ?? 0
+            let remaining = window?.remaining ?? -1
+            let expiresInMs = window?.expiresInMs ?? 0
+            let allDone = window != nil && !(window?.running ?? false) && (total == 0 || remaining <= 0)
+            if window == nil, localEntry == nil {
+                // 云端不可用或窗口查询失败：本机兜底签到
+                localEntry = try? await YktAPI.shared.joinByDynamicQr(account: account, qrContent: code)
+            }
+            let fallbackEntry = window == nil ? localEntry : nil
+            let nextRounds = qrRounds + 1
+            let fused = !allDone && fallbackEntry == nil && nextRounds >= fuseRounds
+            var selfOk = false
+            if fused {
+                if let session = window?.sessionId, !session.isEmpty {
+                    await CloudClient.shared.closeScanWindow(uid: uid, sessionId: session)
+                }
+                if let mine = try? await CloudClient.shared.lastCheckin(uid: uid),
+                   mine.ok || mine.ignored, Double(mine.at) >= scanStarted - 120_000 {
+                    selfOk = true
+                }
+            }
+            // 与 Android 一致：熔断且本机还没签上时，若开启了巡课签到则兜底入课。
+            var patrolEntry: LessonEntry?
+            if fused, !selfOk, SignPrefs.patrol(uid) {
+                await MainActor.run { scanStatus = "正在通过巡课签到入课…" }
+                patrolEntry = try? await YktAPI.shared.checkInByPatrol(lessonId: lesson.id,
+                                                                      account: account)
+            }
+            await MainActor.run {
+                windowId = fused ? "" : (window?.sessionId ?? "")
+                if allDone {
+                    if let localEntry { scanEntry = localEntry }
                     scanStatus = "扫码完成"
                     finishScan(lesson: lesson)
+                    return
                 }
-            } catch {
-                await MainActor.run {
-                    scanning = false
-                    scanStatus = "签到失败，请对准屏幕重试"
+                if let fallbackEntry {
+                    scanEntry = fallbackEntry
+                    scanStatus = "扫码完成"
+                    finishScan(lesson: lesson)
+                    return
                 }
+                scanning = false
+                qrRounds = nextRounds
+                if fused {
+                    if selfOk {
+                        scanStatus = "扫码完成"
+                        finishScan(lesson: lesson)
+                    } else if let patrolEntry {
+                        scanEntry = patrolEntry
+                        scanStatus = "已通过巡课签到入课"
+                        finishScan(lesson: lesson)
+                    } else {
+                        scanStatus = "扫码窗口已关闭，可进入课堂"
+                    }
+                    return
+                }
+                let canRetry = expiresInMs > 0 && qrRounds < maxQrRounds
+                scanStatus = canRetry
+                    ? "已识别二维码，请继续对准屏幕等待下一张"
+                    : "本轮扫码已结束，可进入课堂"
             }
         }
     }
