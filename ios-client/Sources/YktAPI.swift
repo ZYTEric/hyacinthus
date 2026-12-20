@@ -147,12 +147,14 @@ final class YktAPI {
 
     /// 巡课入口签到：source=91/92 不校验动态码 ticket，可直接写入名单（教师端标为「巡课」）。
     func checkInByPatrol(lessonId: String, account: Account) async throws -> LessonEntry {
-        let profile = try await userProfile(cookie: account.cookie)
+        guard lessonId.range(of: "^[0-9]{1,24}$", options: .regularExpression) != nil else {
+            throw YktError.message("课堂编号无效")
+        }
         var lastError: Error = YktError.message("巡课签到失败")
         for source in [91, 92] {
             let body: [String: Any] = ["lessonId": lessonId, "source": source, "joinIfNotIn": true]
             let request = makeRequest("/api/v3/lesson/checkin", method: "POST", cookie: account.cookie,
-                                      uid: profile.uid, app: true,
+                                      uid: account.uid, app: true,
                                       body: try JSONSerialization.data(withJSONObject: body))
             do {
                 let (data, http) = try await send(request)
@@ -164,6 +166,8 @@ final class YktAPI {
                         entry.lessonToken = payload.string("lessonToken", "lesson_token")
                     }
                     entry.bearer = header(http, "set-auth")
+                    // 尽量补上当前课件：进入课堂后无需等 socket hello 就能显示第一页。
+                    _ = await loadLessonInfo(&entry, account: account)
                     return entry
                 }
                 lastError = YktError.message(checkinMessage(code))
@@ -172,6 +176,44 @@ final class YktAPI {
             }
         }
         throw lastError
+    }
+
+    /// 读取当前课堂的活跃课件与内嵌题目（与 Android loadLessonInfo 等价）。
+    @discardableResult
+    func loadLessonInfo(_ entry: inout LessonEntry, account: Account) async -> Bool {
+        guard entry.lessonId.range(of: "^[0-9]{1,24}$", options: .regularExpression) != nil else {
+            return false
+        }
+        let path = "/v/lesson/lesson_info_v2?lesson_id=\(entry.lessonId)"
+        let request = makeRequest(path, cookie: account.cookie, uid: account.uid,
+                                  bearer: entry.bearer,
+                                  referer: site.absoluteString + "/lesson/fullscreen/v3/\(entry.lessonId)")
+        guard let response = try? await send(request), response.1.statusCode == 200,
+              let root = try? dictionary(response.0),
+              let payload = root["data"] as? [String: Any] else { return false }
+        var active = payload.string("activePresentationID", "active_presentation_id")
+        let rows = (payload["presentationList"] ?? payload["presentation_list"]) as? [[String: Any]] ?? []
+        if active.range(of: "^[0-9]{1,24}$", options: .regularExpression) == nil {
+            active = rows.compactMap { presentationIdOf($0) }.first ?? ""
+        }
+        guard active.range(of: "^[0-9]{1,24}$", options: .regularExpression) != nil else { return false }
+        entry.activePresentationId = active
+        if let row = rows.first(where: { presentationIdOf($0) == active }) {
+            let title = row.string("Title", "title")
+            let slideRows = (row["Slides"] ?? row["slides"]) as? [[String: Any]] ?? []
+            let slides = parseSlides(slideRows)
+            if !slides.isEmpty {
+                entry.presentation = Presentation(id: active,
+                                                  title: title.isEmpty ? "课堂课件" : title,
+                                                  slides: slides)
+            }
+        }
+        return true
+    }
+
+    private func presentationIdOf(_ row: [String: Any]) -> String {
+        let id = row.string("presentationID", "presentationId", "presentation_id", "id")
+        return id.range(of: "^[0-9]{1,24}$", options: .regularExpression) != nil ? id : ""
     }
 
     /// 扫码后本机立即用 ticket 完成签到，返回课堂令牌。

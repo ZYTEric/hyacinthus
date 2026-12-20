@@ -4,9 +4,12 @@ struct SettingsView: View {
     @EnvironmentObject private var app: AppState
     @State private var showLogin = false
     @State private var showSwitch = false
-    @State private var showConsent = false
-    @State private var aiAuto = false
     @State private var alertMessage: String?
+    @State private var autoSign = false
+    @State private var patrolSign = false
+    @State private var signDelay = SignPrefs.defaultDelay
+    @State private var signNotice = ""
+    @State private var showAutoSignRisk = false
 
     var body: some View {
         NavigationStack {
@@ -45,6 +48,57 @@ struct SettingsView: View {
                             Text("当前固定使用雨课堂官方节点")
                                 .font(.system(size: 12))
                                 .foregroundStyle(Theme.onSurfaceVariant)
+                        }
+                    }
+
+                    SectionTitle(text: "课堂签到")
+                    Card {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle("自动签到", isOn: Binding(
+                                get: { autoSign },
+                                set: { setAutoSign($0) }
+                            ))
+                            .disabled(app.active == nil)
+                            Text("检测到正在上课的课堂后，按设定的延迟在本机自动签到；"
+                                 + "页面挂起或退到后台也会继续执行。默认关闭，需同时开启巡课签到。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.onSurfaceVariant)
+
+                            Toggle("巡课签到", isOn: Binding(
+                                get: { patrolSign },
+                                set: { setPatrolSign($0) }
+                            ))
+                            .disabled(app.active == nil || !autoSign)
+                            Text("允许用「巡课」入口签到，不需要扫码。教师端名单会标成「巡课」，"
+                                 + "关闭后自动签到不会执行。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.onSurfaceVariant)
+
+                            HStack {
+                                Text("签到延迟")
+                                    .font(.system(size: 15))
+                                Spacer()
+                                Picker("签到延迟", selection: Binding(
+                                    get: { signDelay },
+                                    set: { setSignDelay($0) }
+                                )) {
+                                    ForEach(SignPrefs.delayOptions, id: \.self) { seconds in
+                                        Text("\(seconds) 秒\(delayNote(seconds))").tag(seconds)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .disabled(!(autoSign && patrolSign))
+                            }
+                            Text("当前延迟 \(signDelay) 秒\(delaySuffix)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.onSurfaceVariant)
+
+                            if !signNotice.isEmpty {
+                                Text(signNotice)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.onSurfaceVariant)
+                            }
                         }
                     }
 
@@ -116,65 +170,110 @@ struct SettingsView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
-        }
-    }
-
-    private var cloudStatus: String {
-        guard let account = app.active else { return "未登录" }
-        if CloudClient.shared.consentAgreed(account.uid) {
-            if CloudClient.shared.registered(account.uid) { return "已共享到云端" }
-            let error = CloudClient.shared.syncError(account.uid)
-            return error.isEmpty ? "已同意共享，等待同步…" : "同步失败：\(error)"
-        }
-        if CloudClient.shared.consentDecided(account.uid) { return "仅本地模式" }
-        return "尚未选择共享方式"
-    }
-
-    private var cloudReady: Bool {
-        guard let account = app.active else { return false }
-        return CloudClient.shared.consentAgreed(account.uid)
-            && CloudClient.shared.registered(account.uid)
-    }
-
-    private func agreeCloud() {
-        guard let account = app.active else { return }
-        CloudClient.shared.setConsent(account.uid, agree: true)
-        Task { await app.cloudSyncAll() }
-        alertMessage = "已开启云端共享"
-    }
-
-    private func declineCloud() {
-        guard let account = app.active else { return }
-        CloudClient.shared.setConsent(account.uid, agree: false)
-        alertMessage = "已选择仅本地模式"
-    }
-
-    private func revokeCloud() {
-        guard let account = app.active else { return }
-        Task {
-            try? await CloudClient.shared.setAutoAnswer(uid: account.uid, enabled: false)
-            await CloudClient.shared.revokeServer(uid: account.uid)
-            await MainActor.run {
-                CloudClient.shared.revoke(account.uid)
-                UserDefaults.standard.set(false, forKey: "aiAuto:\(account.uid)")
-                aiAuto = false
-                alertMessage = "已撤回云端共享"
+            .alert("确认开启自动签到", isPresented: $showAutoSignRisk) {
+                Button("取消", role: .cancel) { refreshSign() }
+                Button("同意并开启") { confirmAutoSign() }
+            } message: {
+                Text("开启后，本机检测到正在进行的课堂时，会按设定延迟以「巡课」入口自动签到。\n\n"
+                     + "· 教师端考勤名单会把记录标为「巡课」，与扫码签到不同；\n"
+                     + "· 自动签到可能因网络、课堂状态或风控失败，不保证成功；\n"
+                     + "· 本机会保持自动签到任务运行，页面挂起、锁屏或退到后台仍会尽可能执行；\n"
+                     + "· 每节课每个账号只尝试一次，延迟越短写入越早。\n\n"
+                     + "请确认你了解并接受上述影响。")
+            }
+            .onAppear {
+                refreshSign()
+            }
+            .onChange(of: app.activeUID) { _, _ in
+                refreshSign()
+                signNotice = ""
             }
         }
     }
 
-    private func refreshAi() {
+    // MARK: - 课堂签到
+
+    private func refreshSign() {
         guard let uid = app.active?.uid else {
-            aiAuto = false
+            autoSign = false
+            patrolSign = false
+            signDelay = SignPrefs.defaultDelay
             return
         }
-        aiAuto = UserDefaults.standard.bool(forKey: "aiAuto:\(uid)")
+        let auto = SignPrefs.auto(uid)
+        autoSign = auto
+        patrolSign = auto && SignPrefs.patrol(uid)
+        signDelay = SignPrefs.delay(uid)
     }
 
-    private func setAiAuto(_ enabled: Bool) {
-        guard let uid = app.active?.uid, cloudReady else { return }
-        UserDefaults.standard.set(enabled, forKey: "aiAuto:\(uid)")
-        Task { try? await CloudClient.shared.setAutoAnswer(uid: uid, enabled: enabled) }
+    private func setAutoSign(_ enabled: Bool) {
+        guard let account = app.active else {
+            refreshSign()
+            return
+        }
+        let uid = account.uid
+        if enabled && !SignPrefs.acknowledged(uid) {
+            // 首次开启先恢复开关显示，等用户在弹窗里明确同意后再落地。
+            refreshSign()
+            showAutoSignRisk = true
+            return
+        }
+        applyAutoSign(uid: uid, enabled: enabled)
+    }
+
+    private func confirmAutoSign() {
+        guard let uid = app.active?.uid else { return }
+        SignPrefs.setAcknowledged(uid, true)
+        applyAutoSign(uid: uid, enabled: true)
+    }
+
+    private func applyAutoSign(uid: String, enabled: Bool) {
+        SignPrefs.setAuto(uid, enabled)
+        if !enabled { SignPrefs.setPatrol(uid, false) }
+        refreshSign()
+        AutoSignManager.shared.sync()
+        signNotice = enabled ? "已开启自动签到，延迟 \(SignPrefs.delay(uid)) 秒" : "已关闭自动签到"
+    }
+
+    private func setPatrolSign(_ enabled: Bool) {
+        guard let uid = app.active?.uid else {
+            refreshSign()
+            return
+        }
+        if enabled && !SignPrefs.auto(uid) {
+            signNotice = "请先开启自动签到"
+            refreshSign()
+            return
+        }
+        SignPrefs.setPatrol(uid, enabled)
+        refreshSign()
+        AutoSignManager.shared.sync()
+        signNotice = enabled ? "自动签到时将使用巡课入口" : "自动签到已停用巡课入口"
+    }
+
+    private func setSignDelay(_ seconds: Int) {
+        guard let uid = app.active?.uid else { return }
+        guard SignPrefs.auto(uid), SignPrefs.patrol(uid) else {
+            signNotice = "请先开启自动签到与巡课签到"
+            return
+        }
+        SignPrefs.setDelay(uid, seconds)
+        refreshSign()
+        signNotice = "签到延迟已设为 \(SignPrefs.delay(uid)) 秒"
+    }
+
+    private func delayNote(_ seconds: Int) -> String {
+        switch seconds {
+        case 25: return "（最早）"
+        case 30: return "（推荐）"
+        case 90: return "（最稳）"
+        default: return ""
+        }
+    }
+
+    private var delaySuffix: String {
+        if autoSign && patrolSign { return "" }
+        return autoSign ? "（巡课签到未开启，不会执行）" : "（自动签到已关闭）"
     }
 
     private var accountDetail: String {

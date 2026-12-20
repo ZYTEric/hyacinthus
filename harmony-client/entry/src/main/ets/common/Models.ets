@@ -194,7 +194,8 @@ export interface ProblemNode {
   options: ProblemOption[];
   Options: ProblemOption[];
   Bullets: Object[];
-  bullets: Object[];
+  bullets?: Object[];
+  timestamp?: number;
 }
 
 export interface QrData {

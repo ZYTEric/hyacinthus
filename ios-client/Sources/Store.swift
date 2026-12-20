@@ -2,6 +2,13 @@ import Foundation
 import UIKit
 import CryptoKit
 
+struct CookieHealthAlert: Identifiable, Equatable {
+    var id: String { key }
+    var key: String
+    var uid: String
+    var message: String
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var accounts: [Account] = []
@@ -9,10 +16,18 @@ final class AppState: ObservableObject {
     @Published var lessons: [Lesson] = []
     @Published var busy = false
     @Published var statusText: String = ""
+    /// 云端 Cookie 失效提醒；为空表示无需提示。
+    @Published var cookieAlert: CookieHealthAlert?
 
     private let defaults = UserDefaults.standard
     /// 课堂列表请求序号：切号或重新刷新后，旧请求的结果一律丢弃。
     private var lessonsToken = 0
+    private var cookieHealthBusy = false
+    /// 本地会话更新/重登后递增，用于丢弃更新前发出的旧健康检查结果。
+    private var cookieHealthEpoch = 0
+    private var cookieHealthKey = ""
+    /// 用户已点「知道了」的提醒键，避免同一失效状态每 60 秒重复弹出。
+    private var cookieAlertDismissedKey = ""
 
     init() {
         loadAccounts()
@@ -43,16 +58,20 @@ final class AppState: ObservableObject {
         accounts.removeAll { $0.uid == account.uid }
         accounts.insert(account, at: 0)
         activeUID = account.uid
+        invalidateCookieHealth()
         persist()
+        AutoSignManager.shared.sync()
         Task { await cloudSyncAll() }
     }
 
     func activate(_ uid: String) {
         activeUID = uid
+        invalidateCookieHealth()
         persist()
         // 切号后旧列表属于上一个账号，先清空并让后续请求的结果作废。
         lessons = []
         statusText = "正在读取课堂…"
+        AutoSignManager.shared.sync()
         Task { await cloudSyncAll() }
     }
 
@@ -62,12 +81,14 @@ final class AppState: ObservableObject {
         activeUID = accounts.first?.uid ?? ""
         lessons = []
         lessonsToken += 1
+        invalidateCookieHealth()
         if accounts.isEmpty {
             AccountVault.clear()
             defaults.removeObject(forKey: "activeUid")
         } else {
             persist()
         }
+        AutoSignManager.shared.sync()
     }
 
     private func persist() {
@@ -100,6 +121,7 @@ final class AppState: ObservableObject {
     /// 一旦据此跳过就会让云端代签池里只剩扫码者本人。
     func cloudSyncAll() async {
         let base = lessons.flatMap { [$0.id, $0.classroomId] }.filter { !$0.isEmpty }
+        var updated = false
         for account in accounts where CloudClient.shared.consentAgreed(account.uid) {
             var ids = base
             if account.uid != active?.uid,
@@ -109,8 +131,89 @@ final class AppState: ObservableObject {
                 }
             }
             // 即使本次没有课堂也要注册：拿不到 clientToken 的账号永远不会被代签。
-            try? await CloudClient.shared.syncSession(account: account, classroomIds: ids)
+            do {
+                try await CloudClient.shared.syncSession(account: account, classroomIds: ids)
+                updated = true
+            } catch {
+                // 失败原因已由 syncSession 记录
+            }
         }
+        if updated {
+            // 新 Cookie 已在云端生效：推进版本，丢弃旧检查结果并重新查询状态。
+            cookieHealthEpoch += 1
+            await checkCookieHealth()
+        }
+    }
+
+    // MARK: - 云端 Cookie 健康提醒
+
+    /// 本地会话更新、重新登录或切换账号后调用：丢弃在途旧结果并清除旧提醒。
+    private func invalidateCookieHealth() {
+        cookieHealthEpoch += 1
+        cookieHealthKey = ""
+        cookieAlertDismissedKey = ""
+        cookieAlert = nil
+    }
+
+    func dismissCookieAlert() {
+        cookieAlertDismissedKey = cookieHealthKey
+        cookieAlert = nil
+    }
+
+    /// 检查本机已共享账号的云端 Cookie 状态；失效时弹窗提示重新登录。
+    func checkCookieHealth() async {
+        guard CloudClient.shared.configured, !cookieHealthBusy else { return }
+        let checks = accounts.filter {
+            CloudClient.shared.consentAgreed($0.uid) && CloudClient.shared.registered($0.uid)
+        }
+        guard !checks.isEmpty else {
+            cookieHealthKey = ""
+            cookieAlertDismissedKey = ""
+            cookieAlert = nil
+            return
+        }
+        cookieHealthBusy = true
+        let epoch = cookieHealthEpoch
+        var invalid: [(uid: String, name: String, revision: Int)] = []
+        for account in checks {
+            if let health = try? await CloudClient.shared.cookieHealth(uid: account.uid),
+               health.cookieInvalid {
+                invalid.append((account.uid, account.display, health.cookieRevision))
+            }
+        }
+        cookieHealthBusy = false
+        guard epoch == cookieHealthEpoch else {
+            // 本轮检查发出后本地已更新/切换账号，丢弃旧结果再查一次。
+            await checkCookieHealth()
+            return
+        }
+        guard let first = invalid.first else {
+            // 失效账号已恢复或撤回共享：清除提醒。
+            cookieHealthKey = ""
+            cookieAlertDismissedKey = ""
+            cookieAlert = nil
+            return
+        }
+        var key = ""
+        var names: [String] = []
+        for row in invalid {
+            key += "\(row.uid):\(row.revision);"
+            names.append("· \(row.name)")
+        }
+        if key == cookieHealthKey, cookieAlert != nil { return }
+        if key == cookieAlertDismissedKey, cookieAlert == nil { return }
+        cookieHealthKey = key
+        cookieAlertDismissedKey = ""
+        let message: String
+        if invalid.count == 1 {
+            message = "账号「\(first.name)」的雨课堂登录状态已过期，已被移出云端签到池。\n\n"
+                + "请重新登录对应账号，完成后云端会自动恢复共享并清除本提醒。"
+        } else {
+            message = "以下账号的雨课堂登录状态已过期，已被移出云端签到池：\n"
+                + names.joined(separator: "\n")
+                + "\n\n请重新登录对应账号，完成后云端会自动恢复共享并清除本提醒。"
+        }
+        cookieAlert = CookieHealthAlert(key: key, uid: first.uid, message: message)
     }
 
     /// 扫码发起云端 fan-out 前，把这一节课登记到本机所有已同意共享的账号名下。

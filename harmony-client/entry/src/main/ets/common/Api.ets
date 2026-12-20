@@ -320,6 +320,52 @@ export class YktApi {
     return entry;
   }
 
+  /**
+   * 巡课入口签到：source=91/92 不校验动态码 ticket，可直接写入名单（教师端标为「巡课」）。
+   * source=91 失败时回退 92，与 Android RainClassroom.checkInByPatrol 对齐。
+   */
+  async checkinByPatrol(lessonId: string, account: Account): Promise<LessonEntry> {
+    if (!/^[0-9]{1,24}$/.test(lessonId)) {
+      throw new ApiError('课堂编号无效');
+    }
+    let lastError: ApiError | null = null;
+    for (const source of [91, 92]) {
+      try {
+        const body = JSON.stringify({ lessonId: lessonId, source: source, joinIfNotIn: true });
+        const response = await this.send('/api/v3/lesson/checkin', http.RequestMethod.POST,
+          account.cookie, '', body, SITE + '/lesson/fullscreen/v3/', account.uid, true);
+        const env = JSON.parse(this.text(response)) as CheckinEnvelope;
+        if (env.code === 0) {
+          let token = '';
+          if (env.data !== undefined && env.data !== null) {
+            token = env.data.lessonToken !== undefined ? env.data.lessonToken : env.data.lesson_token;
+          }
+          const entry: LessonEntry = {
+            lessonId: lessonId,
+            lessonToken: token !== undefined ? token : '',
+            bearer: this.headerValue(response, 'set-auth'),
+            activePresentationId: '',
+            presentation: null
+          };
+          hilog.info(0x0000, 'Hyacinthus', 'patrol checkin ok source=%{public}d token=%{public}d',
+            source, entry.lessonToken.length);
+          return entry;
+        }
+        lastError = new ApiError(this.checkinMessage(env.code));
+      } catch (error) {
+        if (error instanceof ApiError) {
+          lastError = error;
+        } else {
+          lastError = new ApiError((error as Error).message);
+        }
+      }
+    }
+    if (lastError !== null) {
+      throw lastError;
+    }
+    throw new ApiError('巡课签到失败');
+  }
+
   async refreshTokens(entry: LessonEntry, account: Account): Promise<void> {    const body = JSON.stringify({ lessonId: entry.lessonId, source: 21, joinIfNotIn: true });
     const response = await this.send('/api/v3/lesson/checkin', http.RequestMethod.POST,
       account.cookie, '', body, SITE + '/lesson/fullscreen/v3/', account.uid, true);
@@ -472,8 +518,16 @@ export class YktApi {
     }
     const dt = raw.Dt !== undefined ? raw.Dt : (raw.dt !== undefined ? raw.dt : raw.Timestamp);
     const options: ProblemOption[] = [];
-    const bullets = raw.options !== undefined && raw.options !== null ? raw.options :
-      (raw.Options !== undefined && raw.Options !== null ? raw.Options : raw.Bullets);
+    let bullets: Object[] | undefined = undefined;
+    if (raw.options !== undefined && raw.options !== null) {
+      bullets = raw.options;
+    } else if (raw.Options !== undefined && raw.Options !== null) {
+      bullets = raw.Options;
+    } else if (raw.Bullets !== undefined && raw.Bullets !== null) {
+      bullets = raw.Bullets;
+    } else if (raw.bullets !== undefined && raw.bullets !== null) {
+      bullets = raw.bullets;
+    }
     if (bullets !== undefined && bullets !== null && Array.isArray(bullets)) {
       const list = bullets as Object[];
       for (let i = 0; i < list.length; i++) {
@@ -483,10 +537,37 @@ export class YktApi {
           options.push(option);
         } else {
           const obj = item as Record<string, Object>;
-          const labelRaw = obj['label'] !== undefined ? obj['label'] : obj['key'];
-          let textRaw = obj['text'] !== undefined ? obj['text'] : obj['value'];
+          let labelRaw: Object | undefined = obj['Label'];
+          if (labelRaw === undefined) {
+            labelRaw = obj['label'];
+          }
+          if (labelRaw === undefined) {
+            labelRaw = obj['Key'];
+          }
+          if (labelRaw === undefined) {
+            labelRaw = obj['key'];
+          }
+          let textRaw: Object | undefined = obj['Value'];
           if (textRaw === undefined) {
-            textRaw = obj['content'] !== undefined ? obj['content'] : obj['title'];
+            textRaw = obj['value'];
+          }
+          if (textRaw === undefined) {
+            textRaw = obj['Text'];
+          }
+          if (textRaw === undefined) {
+            textRaw = obj['text'];
+          }
+          if (textRaw === undefined) {
+            textRaw = obj['Content'];
+          }
+          if (textRaw === undefined) {
+            textRaw = obj['content'];
+          }
+          if (textRaw === undefined) {
+            textRaw = obj['Body'];
+          }
+          if (textRaw === undefined) {
+            textRaw = obj['body'];
           }
           const label = labelRaw !== undefined && labelRaw !== null && labelRaw.toString().length > 0 ?
             labelRaw.toString() : this.letter(i);
@@ -565,11 +646,12 @@ export class YktApi {
 
   private async retry(entry: LessonEntry, account: Account, problem: Problem,
     result: Object, dt: number): Promise<AnswerResult> {
-    const item: Record<string, Object> = {
-      'problemId': problem.id,
-      'dt': dt,
-      'problemType': problem.type,
-      'result': result
+    const item: RetryItem = {
+      problemId: problem.id,
+      dt: dt,
+      problemType: problem.type,
+      result: result,
+      retry_times: null
     };
     const body = JSON.stringify({ problems: [item] });
     const response = await this.send('/api/v3/lesson/problem/retry', http.RequestMethod.POST,
@@ -827,6 +909,14 @@ export class YktApi {
     }
     return { status: response.responseCode, code: code, message: message };
   }
+}
+
+interface RetryItem {
+  problemId: string;
+  dt: number;
+  problemType: number;
+  result: Object;
+  retry_times: Object | null;
 }
 
 interface ApiEnvelopeLike {

@@ -49,3 +49,42 @@ struct ShareSheet: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
+
+/// 直接弹出系统分享面板（主线程调用），并处理 iPad 上的 popover 锚点。
+enum SharePresenter {
+    /// - Parameter cleanup: 分享面板关闭后清理的临时文件，避免残留缓存。
+    static func present(_ items: [Any], cleanup: [URL] = []) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { present(items, cleanup: cleanup) }
+            return
+        }
+        guard let root = topViewController() else {
+            for url in cleanup { try? FileManager.default.removeItem(at: url) }
+            return
+        }
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            for url in cleanup { try? FileManager.default.removeItem(at: url) }
+        }
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = root.view
+            popover.sourceRect = CGRect(x: root.view.bounds.midX,
+                                        y: root.view.bounds.maxY - 1,
+                                        width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        root.present(controller, animated: true)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        guard var root = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            ?? scene?.windows.first?.rootViewController else { return nil }
+        while let presented = root.presentedViewController {
+            if presented.isBeingDismissed { break }
+            root = presented
+        }
+        return root
+    }
+}

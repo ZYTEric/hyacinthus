@@ -13,7 +13,7 @@ struct QRScannerView: View {
 
     var body: some View {
         ZStack {
-            CameraPreview(session: model.session, cameraReady: model.cameraReady)
+            CameraPreview(session: model.session, cameraReady: model.cameraReady, model: model)
                 .ignoresSafeArea()
             VStack {
                 HStack {
@@ -61,6 +61,7 @@ final class ScannerModel: NSObject, ObservableObject, AVCaptureMetadataOutputObj
     private var configured = false
     private var onCode: ((String) -> Void)?
     private var lastValue = ""
+    private var device: AVCaptureDevice?
 
     func start(onCode: @escaping (String) -> Void) {
         self.onCode = onCode
@@ -97,6 +98,7 @@ final class ScannerModel: NSObject, ObservableObject, AVCaptureMetadataOutputObj
             hint = "相机不可用"
             return
         }
+        self.device = device
         session.beginConfiguration()
         if session.canAddInput(input) { session.addInput(input) }
         let output = AVCaptureMetadataOutput()
@@ -120,21 +122,94 @@ final class ScannerModel: NSObject, ObservableObject, AVCaptureMetadataOutputObj
         hint = "已识别二维码"
         onCode?(value)
     }
+
+    /// 点按对焦/曝光：devicePoint 为 [0,1] 设备坐标。
+    func focus(devicePoint: CGPoint) {
+        guard let device else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = devicePoint
+                if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = devicePoint
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+            }
+            device.unlockForConfiguration()
+            hint = "已对焦"
+        } catch {
+            // 对焦失败不影响扫码
+        }
+    }
+
+    /// 双指缩放：在当前倍率上乘以手势比例并限制在设备范围内。
+    func zoom(by factor: CGFloat) {
+        guard let device, factor > 0 else { return }
+        let maxZoom = min(device.activeFormat.videoMaxZoomFactor, 8)
+        let target = max(1, min(maxZoom, device.videoZoomFactor * factor))
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = target
+            device.unlockForConfiguration()
+        } catch {
+            // 部分设备不支持变焦
+        }
+    }
 }
 
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     let cameraReady: Bool
+    let model: ScannerModel
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(model: model)
+    }
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.attach(session)
+        context.coordinator.view = view
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.handleTap(_:)))
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator,
+                                             action: #selector(Coordinator.handlePinch(_:)))
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(pinch)
         return view
     }
 
     func updateUIView(_ uiView: PreviewView, context: Context) {
         uiView.attach(session)
         uiView.updateRotation()
+    }
+
+    final class Coordinator: NSObject {
+        private let model: ScannerModel
+        weak var view: PreviewView?
+
+        init(model: ScannerModel) {
+            self.model = model
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view else { return }
+            let location = gesture.location(in: view)
+            model.focus(devicePoint: view.devicePoint(from: location))
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard gesture.state == .changed else { return }
+            model.zoom(by: gesture.scale)
+            gesture.scale = 1
+        }
     }
 
     /// 预览方向交给系统 RotationCoordinator 计算并持续跟随屏幕旋转：
@@ -191,6 +266,11 @@ struct CameraPreview: UIViewRepresentable {
             if connection.isVideoRotationAngleSupported(angle) {
                 connection.videoRotationAngle = angle
             }
+        }
+
+        /// 把预览视图坐标换算成 AVCaptureDevice 使用的 [0,1] 点坐标。
+        func devicePoint(from location: CGPoint) -> CGPoint {
+            previewLayer.captureDevicePointConverted(fromLayerPoint: location)
         }
     }
 }

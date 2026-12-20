@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct LessonView: View {
     @EnvironmentObject private var app: AppState
@@ -24,6 +25,14 @@ struct LessonView: View {
     @State private var loadToken = 0
     @State private var loading = false
     @State private var pendingPage = -1
+    /// 是否跟随老师当前放映的课件与页码；手动翻页或按按钮可暂停。
+    @State private var followTeacher = true
+    /// 暂停跟随后老师的最新位置，恢复跟随时一次性追上去。
+    @State private var pendingPresentationId = ""
+    /// 顶部状态与底部工具栏是否显示；单击课件页可切换，6 秒无操作自动隐藏。
+    @State private var chromeVisible = true
+    @State private var idleTask: Task<Void, Never>?
+    @State private var showSlideMenu = false
 
     init(lesson: Lesson, entry: LessonEntry, offline: Bool) {
         self.lesson = lesson
@@ -33,21 +42,38 @@ struct LessonView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let landscape = geometry.size.width > geometry.size.height
-            VStack(spacing: 0) {
-                header
+            let wide = geometry.size.width >= 600
+            ZStack {
+                Color.black
                 slide
-                controls(columns: landscape ? 9 : 5)
+                VStack(spacing: 0) {
+                    header
+                    Spacer(minLength: 0)
+                    controls(columns: wide ? 10 : 5)
+                        .padding(.bottom, 10)
+                }
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
             }
             .background(Color(red: 0.106, green: 0.114, blue: 0.129))
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .onAppear(perform: setup)
-        .onDisappear { socket?.close() }
+        .onAppear { setup() }
+        .onDisappear {
+            idleTask?.cancel()
+            idleTask = nil
+            socket?.close()
+        }
         .sheet(isPresented: $showOverview) {
             if let presentation {
-                OverviewView(presentation: presentation, page: $page)
+                OverviewView(presentation: presentation, page: Binding(
+                    get: { page },
+                    set: { newValue in
+                        pauseFollowForManual()
+                        page = newValue
+                    }
+                ))
             }
         }
         .sheet(isPresented: $showProblems) {
@@ -60,6 +86,11 @@ struct LessonView: View {
             if let pdfURL {
                 ShareSheet(items: [pdfURL])
             }
+        }
+        .alert("第 \(page + 1) 页", isPresented: $showSlideMenu) {
+            Button("保存到相册") { saveCurrentPage() }
+            Button("分享") { shareCurrentPage() }
+            Button("取消", role: .cancel) {}
         }
     }
 
@@ -82,7 +113,7 @@ struct LessonView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color.black.opacity(0.28))
+        .background(Color.black.opacity(0.45))
     }
 
     private var slide: some View {
@@ -100,29 +131,67 @@ struct LessonView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture { toggleChrome() }
+        .highPriorityGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in
+                    showChrome()
+                    openSlideMenu()
+                }
+        )
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 40)
+                .onEnded { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) >= 60, abs(dx) > abs(dy) * 1.5 else { return }
+                    showChrome()
+                    pauseFollowForManual()
+                    // 与 Android 一致：左滑看上一页，右滑看下一页。
+                    turn(dx < 0 ? -1 : 1)
+                }
+        )
     }
 
     private func controls(columns: Int) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns),
                   spacing: 6) {
-            action("上一页", enabled: page > 0) { turn(-1) }
+            action("上一页", enabled: page > 0) {
+                pauseFollowForManual()
+                turn(-1)
+            }
             Text(pageText)
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.85))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, minHeight: 40)
-            action("下一页", enabled: canGoNext) { turn(1) }
+            action("下一页", enabled: canGoNext) {
+                pauseFollowForManual()
+                turn(1)
+            }
+            action(followTeacher ? "暂停跟随" : "跟随") { toggleFollow() }
             action("答题\(problems.isEmpty ? "" : " \(problems.count)")",
-                   enabled: !problems.isEmpty) { showProblems = true }
+                   enabled: !problems.isEmpty) {
+                showProblems = true
+            }
             action("全览", enabled: presentation != nil) { showOverview = true }
+            action("换课") { switchLesson() }
+            action("重连", enabled: !offline) { reconnect() }
             action(exporting ? "导出中…" : "导出 PDF", enabled: presentation != nil && !exporting) {
                 exportPDF()
             }
-            action("重连", enabled: !offline) { reconnect() }
             action("关闭") { close() }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color.black.opacity(0.35))
+        .background(Color.black.opacity(0.45))
+        .contentShape(Rectangle())
+        .onLongPressGesture(minimumDuration: 0.45) {
+            showChrome()
+            openSlideMenu()
+        }
     }
 
     private var pageText: String {
@@ -137,7 +206,10 @@ struct LessonView: View {
 
     private func action(_ title: String, enabled: Bool = true,
                         perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
+        Button {
+            showChrome()
+            perform()
+        } label: {
             Text(title)
                 .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
@@ -151,7 +223,159 @@ struct LessonView: View {
         .opacity(enabled ? 1 : 0.35)
     }
 
+    // MARK: - 工具栏显隐
+
+    private func showChrome() {
+        if !chromeVisible {
+            withAnimation(.easeInOut(duration: 0.2)) { chromeVisible = true }
+        }
+        restartIdleTimer()
+    }
+
+    private func hideChrome() {
+        idleTask?.cancel()
+        idleTask = nil
+        guard chromeVisible else { return }
+        withAnimation(.easeInOut(duration: 0.25)) { chromeVisible = false }
+    }
+
+    private func toggleChrome() {
+        if chromeVisible {
+            hideChrome()
+        } else {
+            showChrome()
+        }
+    }
+
+    private func restartIdleTimer() {
+        idleTask?.cancel()
+        idleTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 6_000_000_000)
+            } catch {
+                return
+            }
+            if !Task.isCancelled { hideChrome() }
+        }
+    }
+
+    // MARK: - 跟随老师 / 手动翻页
+
+    private func shouldFollowTeacher() -> Bool {
+        followTeacher || presentation == nil
+    }
+
+    private func pauseFollowForManual() {
+        guard followTeacher else { return }
+        followTeacher = false
+    }
+
+    private func toggleFollow() {
+        followTeacher.toggle()
+        if followTeacher {
+            status = "已恢复跟随教师课件"
+            resumeTeacherPresentation()
+        } else {
+            status = "已暂停跟随，可自行翻页"
+        }
+    }
+
+    private func rememberTeacherPosition(_ pres: String?, page target: Int) {
+        if let pres, !pres.isEmpty { pendingPresentationId = pres }
+        if target > 0 { pendingPage = target }
+    }
+
+    /// 恢复跟随时直接跳到老师当前所在的课件和页码。
+    private func resumeTeacherPresentation() {
+        let pres = pendingPresentationId
+        let target = pendingPage
+        pendingPresentationId = ""
+        pendingPage = -1
+        let active = presentation?.id ?? entry.activePresentationId
+        if !pres.isEmpty && (presentation == nil || pres != active) {
+            load(pres, target: target)
+        } else if target > 0, let count = presentation?.slides.count, count > 0 {
+            page = min(max(0, target - 1), count - 1)
+        }
+    }
+
+    // MARK: - 长按菜单：保存 / 分享
+
+    private func openSlideMenu() {
+        guard presentation != nil, presentation?.slides.indices.contains(page) == true else {
+            status = "还没有可用的课件页"
+            return
+        }
+        showSlideMenu = true
+    }
+
+    private func currentSlideCover() -> String? {
+        guard let presentation, presentation.slides.indices.contains(page) else { return nil }
+        let cover = presentation.slides[page].cover
+        return cover.isEmpty ? nil : cover
+    }
+
+    private func saveCurrentPage() {
+        guard let cover = currentSlideCover() else {
+            status = "还没有可用的课件页"
+            return
+        }
+        let number = page + 1
+        status = "正在保存第 \(number) 页…"
+        Task {
+            do {
+                let image = try await SlideCache.shared.image(for: cover)
+                await MainActor.run {
+                    UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                    status = "第 \(number) 页已保存到相册"
+                }
+            } catch {
+                await MainActor.run {
+                    status = "保存失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func shareCurrentPage() {
+        guard let cover = currentSlideCover() else {
+            status = "还没有可用的课件页"
+            return
+        }
+        let number = page + 1
+        let lessonId = entry.lessonId
+        status = "正在准备分享第 \(number) 页…"
+        Task {
+            do {
+                let image = try await SlideCache.shared.image(for: cover)
+                guard let data = image.jpegData(compressionQuality: 0.92) else {
+                    throw YktError.message("图片编码失败")
+                }
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("share", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if let old = try? FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: nil) {
+                    for file in old { try? FileManager.default.removeItem(at: file) }
+                }
+                let file = dir.appendingPathComponent("hyacinthus-\(lessonId)-p\(number).jpg")
+                try data.write(to: file, options: .atomic)
+                await MainActor.run {
+                    status = "第 \(number) 页已准备分享"
+                    SharePresenter.present([file], cleanup: [file])
+                }
+            } catch {
+                await MainActor.run {
+                    status = "分享失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - 连接与控制
+
     private func setup() {
+        restartIdleTimer()
         if let cached = entry.presentation {
             apply(cached, target: 0)
         }
@@ -193,6 +417,12 @@ struct LessonView: View {
         page = next
     }
 
+    private func switchLesson() {
+        socket?.close()
+        dismiss()
+        Task { await app.refreshLessons() }
+    }
+
     private func close() {
         socket?.close()
         dismiss()
@@ -208,8 +438,14 @@ struct LessonView: View {
             }
             status = "已连接课堂"
             parseTimeline(event)
-            if let pres = presId(event), !pres.isEmpty {
-                load(pres, target: pageOf(event))
+            let pres = presId(event) ?? ""
+            let target = pageOf(event)
+            if !pres.isEmpty {
+                if shouldFollowTeacher() {
+                    load(pres, target: target)
+                } else {
+                    rememberTeacherPosition(pres, page: target)
+                }
             } else if presentation == nil {
                 status = "已连接课堂，等待老师放映课件…"
             }
@@ -218,11 +454,20 @@ struct LessonView: View {
         case "showpresentation":
             parseTimeline(event)
             if let pres = presId(event), !pres.isEmpty {
-                load(pres, target: pageOf(event))
+                let target = pageOf(event)
+                if shouldFollowTeacher() {
+                    load(pres, target: target)
+                } else {
+                    rememberTeacherPosition(pres, page: target)
+                }
             }
         case "presentationupdated", "presentationcreated":
             if let pres = presId(event), !pres.isEmpty {
-                load(pres, target: -1, force: true)
+                if shouldFollowTeacher() {
+                    load(pres, target: -1, force: true)
+                } else {
+                    rememberTeacherPosition(pres, page: -1)
+                }
             }
         case "unlockproblem", "problem":
             handleProblem(event)
@@ -250,6 +495,13 @@ struct LessonView: View {
     private func slideEvent(_ event: [String: Any]) {
         let pres = presId(event)
         let target = pageOf(event)
+        if !shouldFollowTeacher() {
+            rememberTeacherPosition(pres, page: target)
+            if target > 0 {
+                status = "老师在第 \(target) 页 · 已暂停跟随"
+            }
+            return
+        }
         let active = presentation?.id ?? entry.activePresentationId
         if let pres, !pres.isEmpty, pres != active {
             pendingPage = target
@@ -268,7 +520,13 @@ struct LessonView: View {
         var pres = presId(event) ?? ""
         var target = -1
         guard let timeline = event["timeline"] as? [[String: Any]] else {
-            if !pres.isEmpty { load(pres, target: target) }
+            if !pres.isEmpty {
+                if shouldFollowTeacher() {
+                    load(pres, target: target)
+                } else {
+                    rememberTeacherPosition(pres, page: target)
+                }
+            }
             return
         }
         for item in timeline {
@@ -286,7 +544,13 @@ struct LessonView: View {
                 }
             }
         }
-        if !pres.isEmpty { load(pres, target: target) }
+        if !pres.isEmpty {
+            if shouldFollowTeacher() {
+                load(pres, target: target)
+            } else {
+                rememberTeacherPosition(pres, page: target)
+            }
+        }
         if !problems.isEmpty && !showProblems { showProblems = true }
     }
 

@@ -16,6 +16,17 @@ struct CloudJob {
     var skipped: Int
 }
 
+/// 云端 Cookie 健康状态：revision 用于忽略旧会话的过期提醒。
+struct CloudCookieHealth {
+    var sharing: Bool
+    var cookieStatus: String
+    var cookieInvalid: Bool
+    var cookieInvalidAt: Int64
+    var cookieCheckedAt: Int64
+    var cookieUpdatedAt: Int64
+    var cookieRevision: Int
+}
+
 /// 30 秒扫码中继窗口：一个人扫码后保持 30 秒，每次二维码刷新都用新码补签。
 struct CloudScanWindow {
     var sessionId: String = ""
@@ -294,6 +305,19 @@ final class CloudClient {
                             lessonId: row.string("lessonId"),
                             classroomId: row.string("classroomId"),
                             at: (row["at"] as? NSNumber)?.int64Value ?? 0)
+    }
+
+    /// 查询本机已共享账号的云端 Cookie 状态。
+    func cookieHealth(uid: String) async throws -> CloudCookieHealth {
+        let root = try await request("/api/me/status", token: token(uid), timeout: 12)
+        let status = root.string("cookieStatus")
+        return CloudCookieHealth(sharing: root["sharing"] as? Bool ?? false,
+                                 cookieStatus: status.isEmpty ? "unknown" : status,
+                                 cookieInvalid: root["cookieInvalid"] as? Bool ?? false,
+                                 cookieInvalidAt: root.int64("cookieInvalidAt"),
+                                 cookieCheckedAt: root.int64("cookieCheckedAt"),
+                                 cookieUpdatedAt: root.int64("cookieUpdatedAt"),
+                                 cookieRevision: root.int("cookieRevision", 0))
     }
 
     // MARK: - 网络

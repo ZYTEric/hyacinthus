@@ -313,6 +313,13 @@ struct LessonsView: View {
                     selfOk = true
                 }
             }
+            // 与 Android 一致：熔断且本机还没签上时，若开启了巡课签到则兜底入课。
+            var patrolEntry: LessonEntry?
+            if fused, !selfOk, SignPrefs.patrol(uid) {
+                await MainActor.run { scanStatus = "正在通过巡课签到入课…" }
+                patrolEntry = try? await YktAPI.shared.checkInByPatrol(lessonId: lesson.id,
+                                                                      account: account)
+            }
             await MainActor.run {
                 windowId = fused ? "" : (window?.sessionId ?? "")
                 if allDone {
@@ -332,6 +339,10 @@ struct LessonsView: View {
                 if fused {
                     if selfOk {
                         scanStatus = "扫码完成"
+                        finishScan(lesson: lesson)
+                    } else if let patrolEntry {
+                        scanEntry = patrolEntry
+                        scanStatus = "已通过巡课签到入课"
                         finishScan(lesson: lesson)
                     } else {
                         scanStatus = "扫码窗口已关闭，可进入课堂"
@@ -355,9 +366,17 @@ struct LessonsView: View {
         signingLesson = lesson.id
         defer { signingLesson = nil }
         do {
-            _ = try await YktAPI.shared.checkInByPatrol(lessonId: lesson.id, account: account)
-            alertMessage = "已通过巡课入口签到"
+            var entry = try await YktAPI.shared.checkInByPatrol(lessonId: lesson.id, account: account)
+            if entry.lessonToken.isEmpty {
+                try? await YktAPI.shared.refreshTokens(&entry, account: account)
+            }
+            if entry.presentation == nil, !entry.activePresentationId.isEmpty,
+               let loaded = try? await YktAPI.shared.presentation(
+                   id: entry.activePresentationId, entry: entry, account: account) {
+                entry.presentation = loaded
+            }
             await app.refreshLessons()
+            active = ActiveLesson(lesson: lesson, entry: entry)
         } catch {
             alertMessage = error.localizedDescription
         }

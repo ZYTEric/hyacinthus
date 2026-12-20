@@ -8,6 +8,8 @@ import { CloudClient, CloudScanWindow } from '../common/CloudClient';
 import { scanBarcode } from '@kit.ScanKit';
 import { CacheStore, CachedInfo } from '../common/FileCache';
 import { Store } from '../common/Store';
+import { AutoSignService } from '../common/AutoSign';
+import { SignPrefs } from '../common/SignPrefs';
 import { Account, Lesson, LessonEntry, LoginResult, Presentation, QrInfo } from '../common/Models';
 
 @Entry
@@ -39,6 +41,9 @@ struct Index {
   @State loginCode: string = '';
   @State loginBusy: boolean = false;
   @State showCaptcha: boolean = false;
+  @State autoSign: boolean = false;
+  @State patrolSign: boolean = false;
+  @State signDelay: number = 30;
 
   private store: Store = Store.shared();
   private context: common.UIAbilityContext | null = null;
@@ -56,6 +61,9 @@ struct Index {
   /** 课堂列表请求序号与所属账号：切号后丢弃旧请求结果。 */
   private lessonsToken: number = 0;
   private lessonsAccount: string = '';
+  /** 巡课签到前有待关闭的扫码窗口。 */
+  private scanWindowId: string = '';
+  private signBinding: boolean = false;
 
   aboutToAppear(): void {
     this.captchaBridge.handler = (json: string) => {
@@ -68,19 +76,177 @@ struct Index {
     this.stopLoginPolling();
   }
 
+  onPageShow(): void {
+    // 回到前台时同步自动签到状态。
+    this.refreshSignState();
+  }
+
   private async bootstrap(): Promise<void> {
     const context = getContext(this) as common.UIAbilityContext;
     this.context = context;
     await this.store.init(context);
     await CloudClient.shared().init(context);
+    await SignPrefs.shared().init(context);
     this.syncAccounts();
     this.refreshCache();
     await this.refreshCloudState();
+    await this.loadSignPrefs();
+    await this.syncAutoSign();
     if (this.store.active() !== null) {
       await this.refreshLessons();
     } else {
       this.statusText = '请先在「设置」里扫码登录';
     }
+  }
+
+  // ---------------- 自动签到 / 巡课签到 ----------------
+
+  private async loadSignPrefs(): Promise<void> {
+    const context = this.context;
+    const account = this.store.active();
+    if (context !== null) {
+      await SignPrefs.shared().init(context);
+    }
+    const prefs = SignPrefs.shared();
+    let auto = false;
+    let patrol = false;
+    let delay = 30;
+    if (account !== null) {
+      auto = await prefs.auto(account.uid);
+      patrol = auto && await prefs.patrol(account.uid);
+      delay = await prefs.delay(account.uid);
+    }
+    this.signBinding = true;
+    this.autoSign = auto;
+    this.patrolSign = patrol;
+    this.signDelay = delay;
+    this.signBinding = false;
+  }
+
+  private async syncAutoSign(): Promise<void> {
+    const context = this.context;
+    if (context === null) {
+      return;
+    }
+    await AutoSignService.shared().sync(context);
+  }
+
+  private async refreshSignState(): Promise<void> {
+    await this.loadSignPrefs();
+    await this.syncAutoSign();
+  }
+
+  private signDelayDetail(): string {
+    let suffix = '';
+    if (!this.patrolSign) {
+      suffix = this.autoSign ? '（巡课签到未开启，不会执行）' : '（自动签到已关闭）';
+    }
+    return '签到延迟 ' + this.signDelay + ' 秒' + suffix;
+  }
+
+  private async setAutoSign(enabled: boolean): Promise<void> {
+    const account = this.store.active();
+    if (account === null) {
+      this.autoSign = false;
+      return;
+    }
+    if (enabled && !await SignPrefs.shared().ack(account.uid)) {
+      // 首次开启：先让开关停在「开」的位置，等用户在风险弹窗里明确同意后再落地；
+      // 取消时再恢复成关闭，确保开关视觉状态回退。
+      this.autoSign = true;
+      this.patrolSign = false;
+      this.showAutoSignRisk(account.uid);
+      return;
+    }
+    await this.applyAutoSign(account.uid, enabled);
+  }
+
+  private showAutoSignRisk(uid: string): void {
+    promptAction.showDialog({
+      title: '确认开启自动签到',
+      message: '开启后，本机检测到正在进行的课堂时，会按设定延迟以「巡课」入口自动签到。\n\n'
+        + '· 教师端考勤名单会把记录标为「巡课」，与扫码签到不同；\n'
+        + '· 自动签到可能因网络、课堂状态或风控失败，不保证成功；\n'
+        + '· 本机会保持自动签到服务运行，页面挂起、锁屏或退到后台仍会执行（通知栏会显示常驻通知）；\n'
+        + '· 每节课每个账号只尝试一次，延迟越短写入越早。\n\n'
+        + '请确认你了解并接受上述影响。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '同意并开启', color: '#5B3FD9' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 1) {
+        SignPrefs.shared().setAck(uid, true).then(() => {
+          this.applyAutoSign(uid, true);
+        });
+      } else {
+        this.loadSignPrefs();
+      }
+    }).catch(() => {
+      this.loadSignPrefs();
+    });
+  }
+
+  private async applyAutoSign(uid: string, enabled: boolean): Promise<void> {
+    const prefs = SignPrefs.shared();
+    await prefs.setAuto(uid, enabled);
+    if (!enabled) {
+      await prefs.setPatrol(uid, false);
+    }
+    await this.loadSignPrefs();
+    await this.syncAutoSign();
+    if (enabled) {
+      promptAction.showToast({ message: '已开启自动签到，延迟 ' + this.signDelay + ' 秒' });
+    } else {
+      promptAction.showToast({ message: '已关闭自动签到' });
+    }
+  }
+
+  private async setPatrolSign(enabled: boolean): Promise<void> {
+    const account = this.store.active();
+    if (account === null) {
+      this.patrolSign = false;
+      return;
+    }
+    if (enabled && !this.autoSign) {
+      promptAction.showToast({ message: '请先开启自动签到' });
+      await this.loadSignPrefs();
+      return;
+    }
+    await SignPrefs.shared().setPatrol(account.uid, enabled);
+    await this.loadSignPrefs();
+    await this.syncAutoSign();
+    promptAction.showToast({ message: enabled ? '自动签到时将使用巡课入口' : '自动签到已停用巡课入口' });
+  }
+
+  private chooseSignDelay(): void {
+    const account = this.store.active();
+    if (account === null) {
+      promptAction.showToast({ message: '请先登录' });
+      return;
+    }
+    if (!this.autoSign || !this.patrolSign) {
+      promptAction.showToast({ message: '请先开启自动签到与巡课签到' });
+      return;
+    }
+    const uid = account.uid;
+    ActionSheet.show({
+      title: '签到延迟',
+      message: '延迟越短写入越早，越晚越稳',
+      sheets: [
+        { title: '25 秒（最早）', action: () => { this.applySignDelay(uid, 25); } },
+        { title: '30 秒（推荐）', action: () => { this.applySignDelay(uid, 30); } },
+        { title: '45 秒', action: () => { this.applySignDelay(uid, 45); } },
+        { title: '60 秒', action: () => { this.applySignDelay(uid, 60); } },
+        { title: '90 秒（最稳）', action: () => { this.applySignDelay(uid, 90); } }
+      ]
+    });
+  }
+
+  private async applySignDelay(uid: string, seconds: number): Promise<void> {
+    await SignPrefs.shared().setDelay(uid, seconds);
+    await this.loadSignPrefs();
+    promptAction.showToast({ message: '签到延迟已设为 ' + this.signDelay + ' 秒' });
   }
 
   private refreshCache(): void {
@@ -112,6 +278,7 @@ struct Index {
       this.lessonsAccount = '';
       this.lessons = [];
       this.statusText = '';
+      this.refreshSignState();
       this.refreshLessons();
       promptAction.showToast({ message: '已切换账号' });
     });
@@ -127,6 +294,7 @@ struct Index {
       this.lessonsAccount = '';
       this.lessons = [];
       this.statusText = '';
+      this.refreshSignState();
       if (this.store.active() !== null) {
         this.refreshLessons();
       } else {
@@ -308,8 +476,86 @@ struct Index {
     });
   }
 
-  /** 调用系统扫码，扫到动态码后让云端推进同一个 30 秒窗口；多人未完成时继续扫下一张。 */
+  /**
+   * 动态码签到入口：系统扫码框无法在底部放按钮，先在进入扫码前让用户选择
+   * 「扫描二维码」或「使用巡课签到」。
+   */
   private async startDynamicScan(lesson: Lesson): Promise<void> {
+    if (this.store.active() === null) {
+      promptAction.showToast({ message: '请先扫码登录' });
+      return;
+    }
+    promptAction.showDialog({
+      title: '需要验证签到',
+      message: '雨课堂要求扫描课堂动态二维码，请选择签到方式：\n\n'
+        + '· 扫描二维码：对准老师屏幕上的动态码；\n'
+        + '· 使用巡课签到：无需扫码，但教师端会显示为「巡课」，且可能因网络或风控失败。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '使用巡课签到', color: '#5B3FD9' },
+        { text: '扫描二维码', color: '#5B3FD9' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 1) {
+        this.confirmPatrolSign(lesson);
+      } else if (result.index === 2) {
+        this.startDynamicScanQr(lesson);
+      }
+    }).catch(() => {
+    });
+  }
+
+  private confirmPatrolSign(lesson: Lesson): void {
+    promptAction.showDialog({
+      title: '使用巡课入口签到',
+      message: '会以「巡课」身份写入考勤名单，教师端显示为巡课，且可能因网络、课堂状态或风控失败。确定现在签到吗？',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '签到', color: '#5B3FD9' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 1) {
+        this.runPatrolSign(lesson);
+      }
+    }).catch(() => {
+    });
+  }
+
+  /** 巡课签到成功后直接进入课堂；若之前有扫码窗口先关闭。 */
+  private async runPatrolSign(lesson: Lesson): Promise<void> {
+    const account = this.store.active();
+    if (account === null) {
+      promptAction.showToast({ message: '请先扫码登录' });
+      return;
+    }
+    if (this.busy) {
+      return;
+    }
+    this.busy = true;
+    this.signingId = lesson.id;
+    this.statusText = '正在使用巡课签到…';
+    try {
+      if (this.scanWindowId.length > 0) {
+        await CloudClient.shared().closeScanWindow(account.uid, this.scanWindowId);
+        this.scanWindowId = '';
+      }
+      const entry = await YktApi.shared().checkinByPatrol(lesson.id, account);
+      this.store.entries.set(lesson.id, entry);
+      this.statusText = '';
+      promptAction.showToast({ message: '已通过巡课入口签到' });
+      this.refreshLessons();
+      router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
+    } catch (error) {
+      this.statusText = '';
+      promptAction.showToast({ message: (error as Error).message });
+    } finally {
+      this.busy = false;
+      this.signingId = '';
+    }
+  }
+
+  /** 调用系统扫码，扫到动态码后让云端推进同一个 30 秒窗口；多人未完成时继续扫下一张。 */
+  private async startDynamicScanQr(lesson: Lesson): Promise<void> {
     const account = this.store.active();
     const context = this.context;
     if (account === null || context === null) {
@@ -365,6 +611,7 @@ struct Index {
       const opened = await this.openScanWindow(uid, lesson.id, lesson.classroomId ?? '',
         code, windowId);
       windowId = opened === null ? '' : opened.sessionId;
+      this.scanWindowId = windowId;
       // 本机账号没进云端代签池时，云端任务里不会有它，必须自己直接签；
       // 云端仍会按课堂池给其他账号代签，保证「一人扫码，全课堂受益」。
       let localEntry: LessonEntry | null = null;
@@ -419,6 +666,7 @@ struct Index {
         // 同一个未签账号已扫满 3 轮二维码：主动关窗并收尾，不再继续等待。
         if (polled !== null) {
           await CloudClient.shared().closeScanWindow(uid, polled.sessionId);
+          this.scanWindowId = '';
         }
         let selfOk = false;
         try {
@@ -610,6 +858,9 @@ struct Index {
         this.loginMode = 'qr';
         this.loginStatus = '';
         this.syncAccounts();
+        this.lessonsToken++;
+        this.lessonsAccount = '';
+        this.refreshSignState();
         this.refreshLessons();
         this.ensureCloudConsent();
         promptAction.showToast({ message: '登录成功' });
@@ -686,6 +937,9 @@ struct Index {
           }
           this.showLogin = false;
           this.syncAccounts();
+          this.lessonsToken++;
+          this.lessonsAccount = '';
+          this.refreshSignState();
           this.refreshLessons();
           this.ensureCloudConsent();
           promptAction.showToast({ message: '登录成功' });
@@ -1054,6 +1308,56 @@ struct Index {
           if (this.accounts.length === 0) {
             Text('还没有账号，点右上角「扫码添加」').fontSize(13).fontColor('#888888')
           }
+        }
+        .padding(16)
+        .width('100%')
+        .backgroundColor(Color.White)
+        .borderRadius(16)
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 8 }) {
+          Text('课堂签到').fontSize(13).fontColor('#888888')
+          Row() {
+            Text('自动签到').fontSize(15)
+            Blank()
+            Toggle({ type: ToggleType.Switch, isOn: this.autoSign })
+              .enabled(this.activeUid.length > 0)
+              .onChange((isOn: boolean) => {
+                if (this.signBinding) {
+                  return;
+                }
+                this.setAutoSign(isOn);
+              })
+          }
+          .width('100%')
+          Text('检测到正在上课的课堂后，按设定的延迟在本机自动签到；页面挂起或退到后台也会继续执行。'
+            + '默认关闭，需同时开启巡课签到。')
+            .fontSize(12).fontColor('#888888')
+
+          Row() {
+            Text('巡课签到').fontSize(15)
+            Blank()
+            Toggle({ type: ToggleType.Switch, isOn: this.patrolSign })
+              .enabled(this.autoSign)
+              .onChange((isOn: boolean) => {
+                if (this.signBinding) {
+                  return;
+                }
+                this.setPatrolSign(isOn);
+              })
+          }
+          .width('100%')
+          Text('允许用「巡课」入口签到，不需要扫码。教师端名单会标成「巡课」，'
+            + '关闭后自动签到不会执行。')
+            .fontSize(12).fontColor('#888888')
+
+          Text(this.signDelayDetail()).fontSize(14)
+          Button('设置签到延迟').fontSize(13).height(32)
+            .enabled(this.autoSign && this.patrolSign)
+            .opacity(this.autoSign && this.patrolSign ? 1 : 0.45)
+            .onClick(() => {
+              this.chooseSignDelay();
+            })
         }
         .padding(16)
         .width('100%')

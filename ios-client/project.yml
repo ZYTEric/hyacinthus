@@ -48,5 +48,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSLocationWhenInUseUsageDescription: 用于位置签到
         NSCameraUsageDescription: 用于扫描课堂动态二维码签到
+        NSPhotoLibraryAddUsageDescription: 用于保存课件页到相册
+        NSPhotoLibraryUsageDescription: 用于保存与分享课件页
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

@@ -59,6 +59,29 @@ export interface CloudJob {
   skipped: number;
 }
 
+/** 云端 Cookie 健康状态：revision 用于忽略旧会话的过期提醒。 */
+export interface CloudCookieHealth {
+  sharing: boolean;
+  cookieStatus: string;
+  cookieInvalid: boolean;
+  cookieInvalidAt: number;
+  cookieCheckedAt: number;
+  cookieUpdatedAt: number;
+  cookieRevision: number;
+}
+
+interface CookieHealthEnvelope {
+  code: number;
+  msg?: string;
+  sharing?: boolean;
+  cookieStatus?: string;
+  cookieInvalid?: boolean;
+  cookieInvalidAt?: number;
+  cookieCheckedAt?: number;
+  cookieUpdatedAt?: number;
+  cookieRevision?: number;
+}
+
 /** 云端 AI 的答题建议；文本题用 text，选择题用 choice + alternatives。 */
 export interface AiAnswer {
   choice: string;
@@ -442,6 +465,22 @@ export class CloudClient {
     result.reason = row.reason !== undefined ? row.reason : '';
     result.explain = row.explain !== undefined ? row.explain : '';
     result.text = row.text !== undefined ? row.text : '';
+    return result;
+  }
+
+  /** 云端 Cookie 健康状态：查询本机共享账号是否被移出签到池。 */
+  async cookieHealth(uid: string): Promise<CloudCookieHealth> {
+    const root = await this.request('/api/me/status', http.RequestMethod.GET,
+      await this.token(uid), null, 12000) as CookieHealthEnvelope;
+    const result: CloudCookieHealth = {
+      sharing: root.sharing === true,
+      cookieStatus: root.cookieStatus !== undefined ? root.cookieStatus : 'unknown',
+      cookieInvalid: root.cookieInvalid === true,
+      cookieInvalidAt: root.cookieInvalidAt !== undefined ? root.cookieInvalidAt : 0,
+      cookieCheckedAt: root.cookieCheckedAt !== undefined ? root.cookieCheckedAt : 0,
+      cookieUpdatedAt: root.cookieUpdatedAt !== undefined ? root.cookieUpdatedAt : 0,
+      cookieRevision: root.cookieRevision !== undefined ? root.cookieRevision : 0
+    };
     return result;
   }
 
