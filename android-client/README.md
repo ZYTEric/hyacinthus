@@ -1,6 +1,6 @@
-# 风信子（学生课堂客户端 Android · 1.1.3-Preview 单机版）
+# 风信子（学生课堂客户端 Android · 1.1.3 单机版）
 
-最低支持 Android 12（API 31），目标 API 35。应用包名为 `com.hyacinthus.rainclassroom`（Java 命名空间仍为 `io.github.rainstudent`），应用名为「风信子」，当前版本 `1.1.3-preview`（versionCode 6）。
+最低支持 Android 12（API 31），目标 API 35。应用包名为 `com.hyacinthus.rainclassroom`（Java 命名空间仍为 `io.github.rainstudent`），应用名为「风信子」，当前版本 `1.1.3`（versionCode 6）。
 
 单机版不连接任何第三方服务器，不包含云端 Cookie 共享、遥测上报或云端 AI 辅助；所有功能均在本机直连雨课堂官方接口完成。
 

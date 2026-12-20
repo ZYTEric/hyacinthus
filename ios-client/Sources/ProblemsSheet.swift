@@ -79,7 +79,12 @@ struct ProblemsSheet: View {
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(2...4)
                 } else {
-                    ForEach(problem.options) { option in
+                    if problem.options.isEmpty && problem.type < 4 {
+                        Text("选项在图片中，请按图片选择对应字母")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.onSurfaceVariant)
+                    }
+                    ForEach(displayOptions(problem)) { option in
                         optionRow(problem, option)
                     }
                 }
@@ -119,6 +124,13 @@ struct ProblemsSheet: View {
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.onSurfaceVariant)
         }
+    }
+
+    /// 接口给出选项槽位时按真实数量展示；完全没有槽位（选项印在图片里）才兜底 A-D。
+    private func displayOptions(_ problem: Problem) -> [ProblemOption] {
+        if !problem.options.isEmpty { return problem.options }
+        if problem.type >= 4 { return [] }
+        return ["A", "B", "C", "D"].map { ProblemOption(label: $0, text: $0) }
     }
 
     private func optionRow(_ problem: Problem, _ option: ProblemOption) -> some View {

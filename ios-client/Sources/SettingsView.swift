@@ -133,7 +133,7 @@ struct SettingsView: View {
                     SectionTitle(text: "关于")
                     Card {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("风信子 1.1.3-preview（6）")
+                            Text("风信子 1.1.3（6）")
                                 .font(.system(size: 14, weight: .medium))
                             Text("单机版（AGPL-3.0）\n"
                                  + "所有数据与签到均在本机完成，不连接任何第三方服务。")

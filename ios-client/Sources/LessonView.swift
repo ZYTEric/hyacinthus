@@ -59,6 +59,7 @@ struct LessonView: View {
         }
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
         .onAppear { setup() }
         .onDisappear {
             idleTask?.cancel()
@@ -154,7 +155,25 @@ struct LessonView: View {
         )
     }
 
+    @ViewBuilder
     private func controls(columns: Int) -> some View {
+        if #available(iOS 26.0, *) {
+            // iOS 26+ 每个操作按钮直接使用系统 Liquid Glass（可交互），不再套一层毛玻璃底板。
+            controlGrid(columns: columns)
+                .padding(.horizontal, 14)
+        } else {
+            controlGrid(columns: columns)
+                .padding(10)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                )
+                .padding(.horizontal, 14)
+        }
+    }
+
+    private func controlGrid(columns: Int) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns),
                   spacing: 6) {
             action("上一页", enabled: page > 0) {
@@ -184,9 +203,6 @@ struct LessonView: View {
             }
             action("关闭") { close() }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color.black.opacity(0.45))
         .contentShape(Rectangle())
         .onLongPressGesture(minimumDuration: 0.45) {
             showChrome()
@@ -204,23 +220,46 @@ struct LessonView: View {
         return page + 1 < presentation.slides.count
     }
 
+    @ViewBuilder
     private func action(_ title: String, enabled: Bool = true,
                         perform: @escaping () -> Void) -> some View {
-        Button {
-            showChrome()
-            perform()
-        } label: {
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .background(Color(red: 0.18, green: 0.42, blue: 0.86))
-                .foregroundStyle(.white)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        if #available(iOS 26.0, *) {
+            Button {
+                showChrome()
+                perform()
+            } label: {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .foregroundStyle(.white.opacity(enabled ? 0.98 : 0.35))
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .padding(.horizontal, 4)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(enabled),
+                         in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .disabled(!enabled)
+        } else {
+            Button {
+                showChrome()
+                perform()
+            } label: {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(Color.white.opacity(enabled ? 0.12 : 0.05),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(.white.opacity(enabled ? 0.95 : 0.35))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.white.opacity(enabled ? 0.14 : 0.06), lineWidth: 0.5)
+                    )
+            }
+            .disabled(!enabled)
         }
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.35)
     }
 
     // MARK: - 工具栏显隐
@@ -545,7 +584,8 @@ struct LessonView: View {
                 rememberTeacherPosition(pres, page: target)
             }
         }
-        if !problems.isEmpty && !showProblems { showProblems = true }
+        // 与其他端一致：进入课堂时只加载历史题目，不自动弹出答题面板；
+        // 老师新推送题目（unlockproblem / problem）时再由 handleProblem 自动打开。
     }
 
     private func handleProblem(_ event: [String: Any]) {

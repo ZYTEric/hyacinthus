@@ -1,10 +1,10 @@
-# 密钥、签名材料与本地私有资料
-notes/secrets.local.md
-# 本机测试账号（用户名/手机号/密码），绝不入库
-.env.local
+# 本地配置与签名材料（不要提交）
 .env
-Huawei.txt
-风信子应用签名/
+.env.*
+*.local
+*.local.md
+local.properties
+**/keystore.properties
 *.jks
 *.keystore
 *.p12
@@ -12,24 +12,14 @@ Huawei.txt
 *.p7b
 *.provisionprofile
 *.mobileprovision
-local.properties
-android-client/keystore.properties
-# 私密构建专用资源（含备用服务器地址，不随开源仓库分发）
-android-client/app/src/full/
-ios-client/Sources/CloudConfig.plist
-harmony-client/entry/src/main/resources/rawfile/cloud.json
-# 设备 UDID / Team ID 等隐私配置（只放本机 ~/.hyacinthus/devices.conf）
-scripts/devices.conf
-**/devices.conf
-.hyacinthus/
-*.local.md
-*.local
+*.code-workspace
 
 # 构建产物与缓存
 android-client/app/build/
 android-client/.gradle/
 ios-client/build/
 ios-client/signed/
+ios-client/DerivedData/
 harmony-client/build/
 harmony-client/.hvigor/
 .hvigor/
@@ -44,8 +34,7 @@ harmony-client/build*.log
 *.apk
 *.app/
 *.dSYM/
-sign*.log
-resign-*.log
+*.log
 **/DerivedData/
 xcuserdata/
 *.xcuserstate
@@ -54,36 +43,9 @@ xcuserdata/
 __pycache__/
 *.pyc
 
-# 不随仓库分发（仅本地）
-reverse/
-tools/
-toolchain/
-.screenshots/
-*.pptx
-
-# 开发记录与研究脚本（仅本地保留，不入库）
-notes/
-scripts/
-artifacts/
-初步探索/
-
-# 本地备份（含完整历史，可能含敏感信息，绝不提交）
-.backup/
-
-# 现场抓取：动态二维码图片、手机截图，短时有效但不应入库
-captures/
-
-# 动态码 fan-out 服务本地数据与密钥
-server/data/
-server/.env
-
-# 编辑器工作区（含本机 workspaceId 与同级目录布局）
-*.code-workspace
-
-# 系统
+# 系统与编辑器
 .DS_Store
 Thumbs.db
-
-# 本地压缩包与临时文件
-artifacts/*.zip
-*.mp4
+.idea/
+.vscode/
+*.swp

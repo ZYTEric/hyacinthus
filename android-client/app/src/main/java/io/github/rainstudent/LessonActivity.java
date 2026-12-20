@@ -1400,7 +1400,7 @@ public final class LessonActivity extends Activity {
                 ui.onSurfaceVariant, 13);
         hint.setPadding(0, dp(4), 0, dp(4));
         card.addView(hint);
-        String[] labels = {"A", "B", "C", "D", "E", "F"};
+        String[] labels = {"A", "B", "C", "D"};
         if (problem.isMultiple()) {
             for (String label : labels) {
                 CheckBox box = new CheckBox(this);

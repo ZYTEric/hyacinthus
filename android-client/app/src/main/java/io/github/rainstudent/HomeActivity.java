@@ -715,10 +715,19 @@ public final class HomeActivity extends AppCompatActivity {
                     toast("已通过巡课入口签到");
                     refreshLessons();
                     if (isFinishing() || isDestroyed()) return;
-                    Intent intent = new Intent(this, LessonActivity.class);
-                    intent.putExtra("site", activeSite);
-                    intent.putExtra("lessonId", lesson.id());
-                    startActivity(intent);
+                    new MaterialAlertDialogBuilder(this)
+                            .setTitle("已通过巡课入口签到")
+                            .setMessage("已以「巡课」身份写入考勤名单，可进入课堂，或仍用二维码扫码签到。")
+                            .setNegativeButton("仍要扫描二维码", (d, which) ->
+                                    showQrScanDialog(lesson, activeSite))
+                            .setPositiveButton("进入课堂", (d, which) -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                Intent intent = new Intent(this, LessonActivity.class);
+                                intent.putExtra("site", activeSite);
+                                intent.putExtra("lessonId", lesson.id());
+                                startActivity(intent);
+                            })
+                            .show();
                 });
             } catch (IOException | RuntimeException e) {
                 runOnUiThread(() -> {

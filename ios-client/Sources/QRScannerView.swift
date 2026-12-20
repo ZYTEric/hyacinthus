@@ -38,10 +38,11 @@ struct QRScannerView: View {
 
                 if let onPatrol {
                     Button("使用巡课签到") { onPatrol() }
-                        .font(.system(size: 14, weight: .medium))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                        .background(Color.white, in: Capsule())
                         .padding(.top, 10)
                 }
             }

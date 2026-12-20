@@ -58,6 +58,7 @@ struct Index {
   private lessonsToken: number = 0;
   private lessonsAccount: string = '';
   private signBinding: boolean = false;
+  private delayDialog: CustomDialogController | null = null;
 
   aboutToAppear(): void {
     this.captchaBridge.handler = (json: string) => {
@@ -222,17 +223,18 @@ struct Index {
       return;
     }
     const uid = account.uid;
-    ActionSheet.show({
-      title: '签到延迟',
-      message: '延迟越短写入越早，越晚越稳',
-      sheets: [
-        { title: '25 秒（最早）', action: () => { this.applySignDelay(uid, 25); } },
-        { title: '30 秒（推荐）', action: () => { this.applySignDelay(uid, 30); } },
-        { title: '45 秒', action: () => { this.applySignDelay(uid, 45); } },
-        { title: '60 秒', action: () => { this.applySignDelay(uid, 60); } },
-        { title: '90 秒（最稳）', action: () => { this.applySignDelay(uid, 90); } }
-      ]
+    this.delayDialog = new CustomDialogController({
+      builder: SignDelayDialog({
+        current: this.signDelay,
+        onPick: (seconds: number) => {
+          this.applySignDelay(uid, seconds);
+        }
+      }),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      customStyle: true
     });
+    this.delayDialog.open();
   }
 
   private async applySignDelay(uid: string, seconds: number): Promise<void> {
@@ -360,7 +362,7 @@ struct Index {
     try {
       const entry = await YktApi.shared().checkin(lesson.id, account);
       this.store.entries.set(lesson.id, entry);
-      promptAction.showToast({ message: '已进入课堂' });
+      this.showCheckinResultDialog(lesson);
     } catch (error) {
       if (error instanceof DynamicQrError) {
         await this.startDynamicScan(lesson);
@@ -370,6 +372,31 @@ struct Index {
     } finally {
       this.signingId = '';
     }
+  }
+
+  private showCheckinResultDialog(lesson: Lesson): void {
+    promptAction.showDialog({
+      title: '签到结果',
+      message: '雨课堂已接受签到请求，可以在教师名单核对考勤。',
+      buttons: [
+        { text: '知道了', color: '#666666' },
+        { text: '仍要扫描二维码', color: '#5B3FD9' },
+        { text: '打开网页', color: '#5B3FD9' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 1) {
+        this.startDynamicScan(lesson);
+      } else if (result.index === 2) {
+        const context = this.context;
+        if (context !== null) {
+          context.openLink('https://www.yuketang.cn/lesson/student/v3/' + lesson.id)
+            .catch(() => {
+              promptAction.showToast({ message: '无法打开浏览器' });
+            });
+        }
+      }
+    }).catch(() => {
+    });
   }
 
   /**
@@ -436,7 +463,7 @@ struct Index {
       this.statusText = '';
       promptAction.showToast({ message: '已通过巡课入口签到' });
       this.refreshLessons();
-      router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
+      this.showPatrolResultDialog(lesson);
     } catch (error) {
       this.statusText = '';
       promptAction.showToast({ message: (error as Error).message });
@@ -444,6 +471,24 @@ struct Index {
       this.busy = false;
       this.signingId = '';
     }
+  }
+
+  private showPatrolResultDialog(lesson: Lesson): void {
+    promptAction.showDialog({
+      title: '已通过巡课入口签到',
+      message: '已以「巡课」身份写入考勤名单，可进入课堂，或仍用二维码扫码签到。',
+      buttons: [
+        { text: '仍要扫描二维码', color: '#5B3FD9' },
+        { text: '进入课堂', color: '#5B3FD9' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 0) {
+        this.startDynamicScan(lesson);
+      } else {
+        router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
+      }
+    }).catch(() => {
+    });
   }
 
   /** 调用系统扫码，扫到雨课堂动态码后本机完成校验与签到；失败提示重试并允许继续扫。 */
@@ -1113,7 +1158,7 @@ struct Index {
         .alignItems(HorizontalAlign.Start)
 
         Column({ space: 6 }) {
-          Text('风信子 1.1.3-preview（6）').fontSize(14).fontWeight(FontWeight.Medium)
+          Text('风信子 1.1.3（6）').fontSize(14).fontWeight(FontWeight.Medium)
           Text('单机版（AGPL-3.0）\n'
             + '所有数据与签到均在本机完成，不连接任何第三方服务。')
             .fontSize(12).fontColor('#888888')
@@ -1317,5 +1362,70 @@ interface CaptchaPayload {
   ticket?: string;
   randstr?: string;
   error?: string;
+}
+
+/** 签到延迟选择弹窗：每项独立成行，避免 ActionSheet 在平板/分屏下挤压重叠。 */
+@CustomDialog
+struct SignDelayDialog {
+  controller?: CustomDialogController;
+  current: number = 30;
+  onPick: (seconds: number) => void = (seconds: number) => {};
+  private readonly options: number[] = [25, 30, 45, 60, 90];
+
+  private optionLabel(seconds: number): string {
+    if (seconds === 25) {
+      return '25 秒（最早）';
+    }
+    if (seconds === 30) {
+      return '30 秒（推荐）';
+    }
+    if (seconds === 90) {
+      return '90 秒（最稳）';
+    }
+    return seconds + ' 秒';
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      Text('签到延迟')
+        .fontSize(19)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#222222')
+        .width('100%')
+      Text('延迟越短写入越早，越晚越稳。')
+        .fontSize(13)
+        .fontColor('#777777')
+        .width('100%')
+      ForEach(this.options, (seconds: number) => {
+        Button(this.optionLabel(seconds))
+          .fontSize(15)
+          .height(46)
+          .width('100%')
+          .margin({ top: 2 })
+          .backgroundColor(this.current === seconds ? '#E8E0FF' : '#F4F4F6')
+          .fontColor(this.current === seconds ? '#5B3FD9' : '#222222')
+          .onClick(() => {
+            this.onPick(seconds);
+            this.controller?.close();
+          })
+      }, (seconds: number) => seconds.toString())
+      Button('取消')
+        .fontSize(15)
+        .height(44)
+        .width('100%')
+        .margin({ top: 6 })
+        .backgroundColor(Color.Transparent)
+        .fontColor('#666666')
+        .onClick(() => {
+          this.controller?.close();
+        })
+    }
+    .padding(20)
+    .width('88%')
+    .constraintSize({ maxWidth: 420 })
+    .backgroundColor(Color.White)
+    .borderRadius(20)
+    .alignItems(HorizontalAlign.Start)
+  }
 }
 

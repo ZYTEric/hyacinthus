@@ -1,10 +1,10 @@
-# 风信子 · 多端学生课堂客户端（1.1.3-Preview 单机版）
+# 风信子 · 多端学生课堂客户端（1.1.3 单机版）
 
 一个面向学生的多端课堂辅助客户端，当前适配雨课堂（RainClassroom），包含 Android、iOS/iPadOS、HarmonyOS 三端源码。
 
-本分支是 **1.1.3-Preview 单机版**：所有登录、签到、课件与答题均在本机直连官方接口完成，不包含任何云端 Cookie 共享、遥测上报、云端 AI 辅助或自建服务器配置。
+本项目当前版本为 **1.1.3 单机版**：所有登录、签到、课件与答题均在本机直连官方接口完成，不包含任何云端 Cookie 共享、遥测上报、云端 AI 辅助或自建服务器配置。
 
-- Android：Java + 原生 Activity，`minSdk 31 / targetSdk 35`，`applicationId` 为 `com.hyacinthus.rainclassroom`（Java 包名为 `io.github.rainstudent`），版本 `1.1.3-preview`（versionCode 6）
+- Android：Java + 原生 Activity，`minSdk 31 / targetSdk 35`，`applicationId` 为 `com.hyacinthus.rainclassroom`（Java 包名为 `io.github.rainstudent`），版本 `1.1.3`（versionCode 6）
 - iOS/iPadOS：SwiftUI，最低 iOS 17.6，Bundle ID `com.hyacinthus.rainclassroom`
 - HarmonyOS：ArkTS + ArkUI，最低 HarmonyOS 5.0（API 12），Bundle ID `com.hyacinthus.hmos`
 

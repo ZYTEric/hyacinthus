@@ -1301,13 +1301,23 @@ struct LessonPage {
   }
 
   private displayOptions(problem: Problem): ProblemOption[] {
-    if (this.hasOptionText(problem)) {
-      return problem.options;
+    if (problem.options.length > 0) {
+      if (this.hasOptionText(problem)) {
+        return problem.options;
+      }
+      const actual: ProblemOption[] = [];
+      for (let i = 0; i < problem.options.length; i++) {
+        const option = problem.options[i];
+        const fallbackLabel = String.fromCharCode(65 + i);
+        const label = option.label.trim().length > 0 ? option.label : fallbackLabel;
+        actual.push({ label: label, text: label });
+      }
+      return actual;
     }
     if (problem.type >= 4) {
       return [];
     }
-    const labels: string[] = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const labels: string[] = ['A', 'B', 'C', 'D'];
     const result: ProblemOption[] = [];
     for (const label of labels) {
       result.push({ label: label, text: label });

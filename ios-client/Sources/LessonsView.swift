@@ -26,6 +26,10 @@ struct LessonsView: View {
     @State private var scanning = false
     @State private var lastScannedCode = ""
     @State private var pendingPatrolLesson: Lesson?
+    /// 普通签到成功后提示「仍要扫码签到」。
+    @State private var checkinResultLesson: Lesson?
+    /// 巡课签到成功后提示「进入课堂 / 仍要扫码签到」。
+    @State private var patrolResult: ActiveLesson?
 
     var body: some View {
         NavigationStack {
@@ -124,18 +128,35 @@ struct LessonsView: View {
                                   pendingPatrolLesson = lesson
                               })
             }
-            .alert("使用巡课入口签到", isPresented: Binding(
-                get: { pendingPatrolLesson != nil },
-                set: { if !$0 { pendingPatrolLesson = nil } }
+            .alert("签到结果", isPresented: Binding(
+                get: { checkinResultLesson != nil },
+                set: { if !$0 { checkinResultLesson = nil } }
             )) {
-                Button("取消", role: .cancel) { pendingPatrolLesson = nil }
-                Button("签到") {
-                    let lesson = pendingPatrolLesson
-                    pendingPatrolLesson = nil
-                    if let lesson { Task { await patrolSign(lesson) } }
+                Button("仍要扫码签到") {
+                    let lesson = checkinResultLesson
+                    checkinResultLesson = nil
+                    if let lesson { openScan(lesson) }
+                }
+                Button("知道了", role: .cancel) { checkinResultLesson = nil }
+            } message: {
+                Text("雨课堂已接受签到请求，可以在教师名单核对考勤。")
+            }
+            .alert("已通过巡课入口签到", isPresented: Binding(
+                get: { patrolResult != nil },
+                set: { if !$0 { patrolResult = nil } }
+            )) {
+                Button("仍要扫码签到") {
+                    let item = patrolResult
+                    patrolResult = nil
+                    if let item { openScan(item.lesson) }
+                }
+                Button("进入课堂") {
+                    let item = patrolResult
+                    patrolResult = nil
+                    active = item
                 }
             } message: {
-                Text("会以「巡课」身份写入考勤名单，教师端显示为巡课。确定现在签到吗？")
+                Text("已以「巡课」身份写入考勤名单，可进入课堂，或仍用二维码扫码签到。")
             }
             .task {
                 if app.lessons.isEmpty { await app.refreshLessons() }
@@ -148,6 +169,56 @@ struct LessonsView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+        }
+        .overlay { patrolConfirmOverlay }
+    }
+
+    /// 巡课签到确认弹窗：按钮统一白色文字，避免系统取消按钮的灰色文字看起来像不可点。
+    @ViewBuilder
+    private var patrolConfirmOverlay: some View {
+        if let lesson = pendingPatrolLesson {
+            ZStack {
+                Color.black.opacity(0.45)
+                    .ignoresSafeArea()
+                    .onTapGesture { pendingPatrolLesson = nil }
+                VStack(spacing: 14) {
+                    Text("使用巡课入口签到")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("会以「巡课」身份写入考勤名单，教师端显示为巡课。确定现在签到吗？")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("取消") { pendingPatrolLesson = nil }
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.white.opacity(0.14),
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        Button("签到") {
+                            pendingPatrolLesson = nil
+                            Task { await patrolSign(lesson) }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.white.opacity(0.22),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: 380)
+                .background(Color(red: 0.13, green: 0.14, blue: 0.17).opacity(0.96),
+                            in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                )
+                .padding(.horizontal, 24)
+            }
+            .transition(.opacity)
         }
     }
 
@@ -182,7 +253,7 @@ struct LessonsView: View {
         defer { signingLesson = nil }
         do {
             _ = try await YktAPI.shared.enterLesson(lesson, account: account)
-            alertMessage = "签到成功"
+            checkinResultLesson = lesson
         } catch YktError.dynamicQr {
             openScan(lesson)
         } catch {
@@ -253,7 +324,7 @@ struct LessonsView: View {
                 entry.presentation = loaded
             }
             await app.refreshLessons()
-            active = ActiveLesson(lesson: lesson, entry: entry)
+            patrolResult = ActiveLesson(lesson: lesson, entry: entry)
         } catch {
             alertMessage = error.localizedDescription
         }
