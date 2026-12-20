@@ -35,14 +35,7 @@ struct ProblemsSheet: View {
             .background(Theme.background)
             .navigationTitle("待答题目")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("AI 辅助 · 仅供参考", isPresented: Binding(
-                get: { aiMessage != nil },
-                set: { if !$0 { aiMessage = nil } }
-            )) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                Text(aiMessage ?? "")
-            }
+
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { dismiss() }
@@ -96,12 +89,6 @@ struct ProblemsSheet: View {
                 }
 
                 HStack {
-                    Button(aiBusy == problem.id ? "AI 作答中…" : "AI辅助") {
-                        askAi(problem)
-                    }
-                    .buttonStyle(TonalButtonStyle())
-                    .disabled(aiBusy != nil || submitting != nil)
-
                     Button(submitting == problem.id ? "提交中…" : "提交") {
                         submit(problem)
                     }

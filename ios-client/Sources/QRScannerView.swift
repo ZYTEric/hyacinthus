@@ -7,6 +7,7 @@ struct QRScannerView: View {
     let status: String
     let onCode: (String) -> Void
     let onClose: () -> Void
+    var onPatrol: (() -> Void)? = nil
 
     @StateObject private var model = ScannerModel()
 
@@ -34,8 +35,17 @@ struct QRScannerView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 48)
+
+                if let onPatrol {
+                    Button("使用巡课签到") { onPatrol() }
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 10)
+                }
             }
+            .padding(.bottom, 40)
         }
         .onAppear { model.start(onCode: onCode) }
         .onDisappear { model.stop() }

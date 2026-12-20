@@ -9,6 +9,8 @@ import {
 const SITE: string = 'https://www.yuketang.cn';
 const UA: string = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+/** 服务端要求先过腾讯防水墙（50046）时抛出的固定文案。 */
+export const NEED_CAPTCHA: string = 'NEED_CAPTCHA';
 
 class ApiError extends Error {
   constructor(message: string) {
@@ -27,6 +29,8 @@ export class YktApi {
   private static instance: YktApi | null = null;
   /** 扫码登录时 pre-info 下发的 Cookie，登录成功后合并。 */
   private pendingCookies: string = '';
+  /** 手机号登录用的推送设备号，安装期内保持稳定。 */
+  private pushDevice: string = '';
 
   static shared(): YktApi {
     if (YktApi.instance === null) {
@@ -619,40 +623,7 @@ export class YktApi {
     const env = JSON.parse(this.text(response)) as QrEnvelope;
     hilog.info(0x0000, 'Hyacinthus', 'poll login code=%{public}d http=%{public}d', env.code, response.responseCode);
     if (env.code === 0) {
-      const cookie = this.mergeCookies(this.pendingCookies, response);
-      hilog.info(0x0000, 'Hyacinthus', 'login cookie length=%{public}d keys=%{public}s',
-        cookie.length, this.cookieKeys(cookie));
-      if (cookie.length === 0) {
-        throw new ApiError('登录未返回会话 Cookie，请重新扫码');
-      }
-      // 登录响应本身可能已带 user_id；资料接口只是补充信息，失败不应让整次登录作废。
-      let uid = '';
-      let name = '';
-      let school = '';
-      if (env.data !== undefined && env.data !== null) {
-        const rawId = env.data.user_id !== undefined ? env.data.user_id : env.data.id;
-        if (rawId !== undefined && rawId !== null) {
-          uid = rawId.toString();
-        }
-        const rawName = env.data.name !== undefined ? env.data.name : env.data.nickname;
-        if (rawName !== undefined && rawName !== null) {
-          name = rawName.toString();
-        }
-      }
-      try {
-        const profile = await this.profile(cookie);
-        uid = profile.uid;
-        name = profile.name;
-        school = profile.school;
-        hilog.info(0x0000, 'Hyacinthus', 'login profile uid=%{public}s', profile.uid);
-      } catch (error) {
-        hilog.warn(0x0000, 'Hyacinthus', 'login profile failed: %{public}s', (error as Error).message);
-        if (!/^[0-9]{1,24}$/.test(uid)) {
-          throw new ApiError('登录成功但无法确认账号，请重新扫码');
-        }
-      }
-      const result: LoginResult = { cookie: cookie, uid: uid, name: name, school: school };
-      return result;
+      return await this.finishLogin(env, response, this.pendingCookies);
     }
     if (env.code === 50400) {
       throw new ApiError('二维码已过期，请刷新');
@@ -661,6 +632,129 @@ export class YktApi {
       return null;
     }
     throw new ApiError('登录失败（' + env.code + '）');
+  }
+
+  // ---------- 手机号登录（短信 / 密码，均需腾讯防水墙 ticket） ----------
+
+  async sendSmsCode(phone: string, ticket: string, randstr: string): Promise<void> {
+    const body = JSON.stringify({ phoneNumber: phone, email: '', ticket: ticket, rand: randstr });
+    const response = await this.send('/api/v3/user/code/send', http.RequestMethod.POST,
+      '', '', body, SITE + '/', '', true);
+    const env = JSON.parse(this.text(response)) as LoginEnvelope;
+    if (env.code === 50046) {
+      throw new ApiError(NEED_CAPTCHA);
+    }
+    if (env.code !== 0) {
+      throw new ApiError(this.loginMessage(env, '验证码发送失败（' + env.code + '）'));
+    }
+  }
+
+  async loginBySms(phone: string, code: string, ticket: string, randstr: string): Promise<LoginResult> {
+    const verifyBody = JSON.stringify({
+      phoneNumber: phone, email: '', code: code, ticket: ticket, rand: randstr
+    });
+    const verified = await this.send('/api/v3/user/code/verify', http.RequestMethod.POST,
+      '', '', verifyBody, SITE + '/', '', true);
+    const verifyEnv = JSON.parse(this.text(verified)) as LoginEnvelope;
+    if (verifyEnv.code === 50046) {
+      throw new ApiError(NEED_CAPTCHA);
+    }
+    if (verifyEnv.code !== 0) {
+      throw new ApiError(this.loginMessage(verifyEnv, '验证码错误'));
+    }
+    const body = JSON.stringify({
+      type: 3, phoneNumber: phone, password: '', email: '', code: code,
+      pushDeviceId: this.pushDeviceId(), ticket: ticket, rand: randstr
+    });
+    return await this.appLogin(body);
+  }
+
+  async loginByPassword(account: string, password: string, ticket: string,
+    randstr: string): Promise<LoginResult> {
+    const isPhone = /^1[0-9]{10}$/.test(account);
+    const body = JSON.stringify({
+      type: 1, phoneNumber: isPhone ? account : '', email: isPhone ? '' : account,
+      password: password, code: '', pushDeviceId: this.pushDeviceId(),
+      ticket: ticket, rand: randstr
+    });
+    return await this.appLogin(body);
+  }
+
+  private async appLogin(body: string): Promise<LoginResult> {
+    const response = await this.send('/api/v3/user/login/app', http.RequestMethod.POST,
+      '', '', body, SITE + '/', '', true);
+    const env = JSON.parse(this.text(response)) as LoginEnvelope;
+    if (env.code === 50046) {
+      throw new ApiError(NEED_CAPTCHA);
+    }
+    if (env.code !== 0) {
+      throw new ApiError(this.loginMessage(env, '登录失败（' + env.code + '）'));
+    }
+    const qr: QrEnvelope = {
+      code: env.code,
+      data: {
+        token: '', qrImage: '', qr_image: '',
+        user_id: env.data !== null && env.data !== undefined ? env.data.user_id : undefined,
+        id: env.data !== null && env.data !== undefined ? env.data.id : undefined,
+        name: env.data !== null && env.data !== undefined ? env.data.name : undefined,
+        nickname: env.data !== null && env.data !== undefined ? env.data.nickname : undefined
+      }
+    };
+    return await this.finishLogin(qr, response, '');
+  }
+
+  private loginMessage(env: LoginEnvelope, fallback: string): string {
+    if (env.msg !== undefined && env.msg.length > 0) {
+      return env.msg;
+    }
+    if (env.message !== undefined && env.message.length > 0) {
+      return env.message;
+    }
+    return fallback;
+  }
+
+  private pushDeviceId(): string {
+    if (this.pushDevice.length === 0) {
+      this.pushDevice = 'hms' + Date.now().toString(16) + Math.random().toString(16).substring(2, 10);
+    }
+    return this.pushDevice;
+  }
+
+  /** 登录成功后合并 Cookie、补资料并校验账号。 */
+  private async finishLogin(env: QrEnvelope, response: http.HttpResponse,
+    baseCookie: string): Promise<LoginResult> {
+    const cookie = this.mergeCookies(baseCookie, response);
+    hilog.info(0x0000, 'Hyacinthus', 'login cookie length=%{public}d keys=%{public}s',
+      cookie.length, this.cookieKeys(cookie));
+    if (cookie.length === 0) {
+      throw new ApiError('登录未返回会话 Cookie，请重新登录');
+    }
+    let uid = '';
+    let name = '';
+    let school = '';
+    if (env.data !== undefined && env.data !== null) {
+      const rawId = env.data.user_id !== undefined ? env.data.user_id : env.data.id;
+      if (rawId !== undefined && rawId !== null) {
+        uid = rawId.toString();
+      }
+      const rawName = env.data.name !== undefined ? env.data.name : env.data.nickname;
+      if (rawName !== undefined && rawName !== null) {
+        name = rawName.toString();
+      }
+    }
+    try {
+      const profile = await this.profile(cookie);
+      uid = profile.uid;
+      name = profile.name;
+      school = profile.school;
+    } catch (error) {
+      hilog.warn(0x0000, 'Hyacinthus', 'login profile failed: %{public}s', (error as Error).message);
+      if (!/^[0-9]{1,24}$/.test(uid)) {
+        throw new ApiError('登录成功但无法确认账号，请重新登录');
+      }
+    }
+    const result: LoginResult = { cookie: cookie, uid: uid, name: name, school: school };
+    return result;
   }
 
   // ---------- 位置确认 ----------
@@ -740,6 +834,20 @@ interface ApiEnvelopeLike {
   msg: string;
   message: string;
   data: Object;
+}
+
+interface LoginData {
+  user_id?: string;
+  id?: string;
+  name?: string;
+  nickname?: string;
+}
+
+interface LoginEnvelope {
+  code: number;
+  msg?: string;
+  message?: string;
+  data?: LoginData;
 }
 
 interface GeoSession {

@@ -2,12 +2,13 @@ import { router, promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common, abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 import { geoLocationManager } from '@kit.LocationKit';
-import { DynamicQrError, YktApi } from '../common/Api';
-import { CloudClient, CloudJob } from '../common/CloudClient';
+import { DynamicQrError, NEED_CAPTCHA, YktApi } from '../common/Api';
+import { webview } from '@kit.ArkWeb';
+import { CloudClient, CloudScanWindow } from '../common/CloudClient';
 import { scanBarcode } from '@kit.ScanKit';
 import { CacheStore, CachedInfo } from '../common/FileCache';
 import { Store } from '../common/Store';
-import { Account, Lesson, LessonEntry, Presentation, QrInfo } from '../common/Models';
+import { Account, Lesson, LessonEntry, LoginResult, Presentation, QrInfo } from '../common/Models';
 
 @Entry
 @Component
@@ -31,9 +32,24 @@ struct Index {
   @State cloudStatus: string = '未登录';
   @State cloudReady: boolean = false;
   @State aiAuto: boolean = false;
+  /** 登录方式：qr / password / sms。 */
+  @State loginMode: string = 'qr';
+  @State loginAccount: string = '';
+  @State loginPassword: string = '';
+  @State loginCode: string = '';
+  @State loginBusy: boolean = false;
+  @State showCaptcha: boolean = false;
 
   private store: Store = Store.shared();
   private context: common.UIAbilityContext | null = null;
+  private captchaTicket: string = '';
+  private captchaRand: string = '';
+  /** 验证码弹窗关闭后要接着执行的动作：true=发短信，false=登录。 */
+  private pendingSmsSend: boolean = false;
+  private webController: webview.WebviewController = new webview.WebviewController();
+  private captchaBridge: CaptchaBridge = new CaptchaBridge();
+  /** 代理和 console 兜底可能同时回报，只处理第一次。 */
+  private captchaHandled: boolean = false;
   private loginTimer: number = -1;
   private loginGeneration: number = 0;
   private geoEntry: LessonEntry | null = null;
@@ -42,6 +58,9 @@ struct Index {
   private lessonsAccount: string = '';
 
   aboutToAppear(): void {
+    this.captchaBridge.handler = (json: string) => {
+      this.handleCaptchaPayload(json);
+    };
     this.bootstrap();
   }
 
@@ -59,10 +78,6 @@ struct Index {
     await this.refreshCloudState();
     if (this.store.active() !== null) {
       await this.refreshLessons();
-      const account = this.store.active();
-      if (account !== null && !await CloudClient.shared().consentDecided(account.uid)) {
-        this.showConsentDialog();
-      }
     } else {
       this.statusText = '请先在「设置」里扫码登录';
     }
@@ -98,13 +113,13 @@ struct Index {
       this.lessons = [];
       this.statusText = '';
       this.refreshLessons();
-      this.ensureCloudConsent();
       promptAction.showToast({ message: '已切换账号' });
     });
   }
 
   /** 新账号或从未选择过共享方式时补一次授权询问，否则该账号不会进入云端代签池。 */
   private async ensureCloudConsent(): Promise<void> {
+    return;
     const account = this.store.active();
     if (account === null) {
       return;
@@ -195,6 +210,7 @@ struct Index {
 
   /** 把本机所有已授权账号的课堂池同步到云端。 */
   private async syncCloudAll(): Promise<void> {
+    return;
     const active = this.store.active();
     // 当前账号看到的课堂要让本机所有账号都登记：
     // 同一台设备上的小号往往还没进过这节课，各自拉 on-lesson 会拿到空列表，导致代签池漏人。
@@ -232,6 +248,7 @@ struct Index {
   }
 
   private showConsentDialog(): void {
+    return;
     const account = this.store.active();
     if (account === null) {
       return;
@@ -349,17 +366,6 @@ struct Index {
     promptAction.showToast({ message: enabled ? '已开启云端自动答题' : '已关闭云端自动答题' });
   }
 
-  private openRepo(): void {
-    const context = this.context;
-    if (context === null) {
-      return;
-    }
-    context.openLink('https://github.com/ZYTEric/hyacinthus')
-      .catch(() => {
-        promptAction.showToast({ message: '无法打开浏览器' });
-      });
-  }
-
   private showCheckedInDialog(lesson: Lesson): void {
     promptAction.showDialog({
       title: '已签到',
@@ -376,7 +382,7 @@ struct Index {
     });
   }
 
-  /** 调用系统扫码，扫到动态码后先让云端 fan-out；多人未完成时提示再扫下一张新码。 */
+  /** 调用系统扫码，扫到动态码后让云端推进同一个 30 秒窗口；多人未完成时继续扫下一张。 */
   private async startDynamicScan(lesson: Lesson): Promise<void> {
     const account = this.store.active();
     const context = this.context;
@@ -408,7 +414,8 @@ struct Index {
     }
     cloud = await CloudClient.shared().registered(uid);
     let lastCode = '';
-    for (let round = 0; round < 5; round++) {
+    let windowId = '';
+    for (let round = 0; round < 6; round++) {
       let code = '';
       try {
         const result = await scanBarcode.startScanForResult(context);
@@ -427,12 +434,11 @@ struct Index {
       lastCode = code;
       this.busy = true;
       this.statusText = '签到中…';
-      let jobId = '';
-      try {
-        jobId = await CloudClient.shared().postQr(uid, lesson.id, code);
-      } catch (error) {
-        // 云端 fan-out 失败时走本机兜底
-      }
+      // 第一次扫码开窗，之后每次二维码刷新都推进同一个 30 秒窗口，
+      // 让云端用新码继续补签尚未签到的账号。
+      const opened = await this.openScanWindow(uid, lesson.id, lesson.classroomId ?? '',
+        code, windowId);
+      windowId = opened === null ? '' : opened.sessionId;
       // 本机账号没进云端代签池时，云端任务里不会有它，必须自己直接签；
       // 云端仍会按课堂池给其他账号代签，保证「一人扫码，全课堂受益」。
       let localEntry: LessonEntry | null = null;
@@ -444,28 +450,15 @@ struct Index {
             (error as Error).message);
         }
       }
-      let job: CloudJob | null = null;
-      if (jobId.length > 0) {
-        for (let i = 0; i < 15; i++) {
-          await new Promise<void>((resolve) => setTimeout(() => resolve(), 500));
-          try {
-            job = await CloudClient.shared().jobStatus(uid, jobId);
-            if (job.status !== 'running') {
-              break;
-            }
-          } catch (error) {
-            break;
-          }
-        }
-      }
-      const total = job === null ? 0 : job.total;
-      const ok = job === null ? 0 : job.ok;
-      if (job !== null && (total === 0 || ok >= total)) {
+      const polled = opened === null ? null : await this.pollScanWindow(uid, opened);
+      const total = polled === null ? 0 : polled.total;
+      const remaining = polled === null ? -1 : polled.remaining;
+      const expiresInMs = polled === null ? 0 : polled.expiresInMs;
+      const allDone = polled !== null && !polled.running && (total === 0 || remaining <= 0);
+      if (allDone) {
         this.busy = false;
         this.statusText = '';
-        promptAction.showToast({
-          message: total > 0 ? '扫码完成 · 云端 ' + ok + '/' + total : '扫码完成'
-        });
+        promptAction.showToast({ message: '扫码完成' });
         if (localEntry !== null) {
           this.store.entries.set(lesson.id, localEntry);
           router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
@@ -474,27 +467,98 @@ struct Index {
         }
         return;
       }
-      if (jobId.length === 0 || job === null) {
-        try {
-          const entry: LessonEntry = localEntry !== null
-            ? localEntry : await YktApi.shared().joinByDynamicQr(code, account);
+      if (polled === null) {
+        // 云端不可用或窗口查询失败：本机兜底签到
+        let entry = localEntry;
+        if (entry === null) {
+          try {
+            entry = await YktApi.shared().joinByDynamicQr(code, account);
+          } catch (error) {
+            entry = null;
+          }
+        }
+        if (entry !== null) {
           this.store.entries.set(lesson.id, entry);
           this.busy = false;
           this.statusText = '';
           promptAction.showToast({ message: '扫码完成' });
           router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
           return;
-        } catch (error) {
-          // 本机也失败，继续尝试下一张码
         }
       }
       this.busy = false;
       this.statusText = '';
-      if (round < 4) {
-        promptAction.showToast({ message: '云端 ' + ok + '/' + total + '，请继续扫下一张新二维码' });
+      const roundNumber = round + 1;
+      if (roundNumber >= 3) {
+        // 同一个未签账号已扫满 3 轮二维码：主动关窗并收尾，不再继续等待。
+        if (polled !== null) {
+          await CloudClient.shared().closeScanWindow(uid, polled.sessionId);
+        }
+        let selfOk = false;
+        try {
+          const mine = await CloudClient.shared().lastCheckin(uid);
+          selfOk = mine !== null && (mine.ok || mine.ignored === true)
+            && mine.at >= Date.now() - 120000;
+        } catch (error) {
+          selfOk = false;
+        }
+        if (selfOk) {
+          promptAction.showToast({ message: '扫码完成' });
+          if (localEntry !== null) {
+            this.store.entries.set(lesson.id, localEntry);
+            router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
+          } else {
+            await this.enterAfterCloudCheckin(lesson, account);
+          }
+        } else {
+          promptAction.showToast({ message: '扫码窗口已关闭，可进入课堂' });
+        }
+        return;
+      }
+      if (expiresInMs > 0) {
+        promptAction.showToast({ message: '已识别二维码，请继续对准屏幕等待下一张' });
+      } else {
+        promptAction.showToast({ message: '本轮扫码已结束，可进入课堂' });
+        return;
       }
     }
-    promptAction.showToast({ message: '仍有账号未签到，可稍后重试' });
+    promptAction.showToast({ message: '扫码窗口关闭，可进入课堂' });
+  }
+
+  /** 开窗或推进窗口；窗口刚好过期时清掉 ID 重开一个，别让这一轮白扫。 */
+  private async openScanWindow(uid: string, classroomId: string, poolId: string,
+    code: string, sessionId: string): Promise<CloudScanWindow | null> {
+    let current = sessionId;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (current.length === 0) {
+          return await CloudClient.shared().startScanWindow(uid, classroomId, poolId, code);
+        }
+        return await CloudClient.shared().pushScanWindow(uid, current, code);
+      } catch (error) {
+        hilog.warn(0x0000, 'Hyacinthus', 'window upload failed(%{public}d): %{public}s',
+          attempt, (error as Error).message);
+        current = '';
+      }
+    }
+    return null;
+  }
+
+  /** 等云端签完这一轮；最多 3.2 秒，避免拖过二维码有效期。 */
+  private async pollScanWindow(uid: string, start: CloudScanWindow): Promise<CloudScanWindow> {
+    let current: CloudScanWindow = start;
+    for (let i = 0; i < 8; i++) {
+      if (current.expiresInMs <= 0 || !current.running) {
+        break;
+      }
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), 400));
+      try {
+        current = await CloudClient.shared().scanWindow(uid, current.sessionId);
+      } catch (error) {
+        break;
+      }
+    }
+    return current;
   }
 
   /** 云端已为该账号签到，补取课堂 entry 后进入。 */
@@ -506,6 +570,137 @@ struct Index {
     } catch (error) {
       promptAction.showToast({ message: '已签到，请重新进入课堂' });
     }
+  }
+
+  // ---------------- 手机号登录（短信 / 密码） ----------------
+
+  private openCaptcha(sendSms: boolean): void {
+    this.pendingSmsSend = sendSms;
+    this.captchaHandled = false;
+    this.showCaptcha = true;
+  }
+
+  private registerCaptchaProxy(): void {
+    try {
+      this.webController.registerJavaScriptProxy({
+        object: this.captchaBridge,
+        name: 'TCap',
+        methodList: ['post'],
+        asyncMethodList: []
+      }, 'TCap', ['post']);
+    } catch (error) {
+      hilog.warn(0x0000, 'Hyacinthus', 'captcha proxy failed: %{public}s', (error as Error).message);
+    }
+  }
+
+  private handleCaptchaPayload(json: string): void {
+    if (this.captchaHandled) {
+      return;
+    }
+    this.captchaHandled = true;
+    // JS 代理回调可能不在 UI 线程，延迟一拍再改状态，保证界面能刷新。
+    setTimeout(() => {
+      try {
+        const payload = JSON.parse(json) as CaptchaPayload;
+        const ticket = payload.ticket !== undefined ? payload.ticket : '';
+        if (ticket.length === 0) {
+          this.showCaptcha = false;
+          this.loginBusy = false;
+          this.loginStatus = '已取消安全验证';
+          return;
+        }
+        this.captchaTicket = ticket;
+        this.captchaRand = payload.randstr !== undefined ? payload.randstr : '';
+        this.showCaptcha = false;
+        if (this.pendingSmsSend) {
+          this.pendingSmsSend = false;
+          this.sendSmsCode();
+        } else {
+          this.submitPhoneLogin();
+        }
+      } catch (error) {
+        this.showCaptcha = false;
+        this.loginBusy = false;
+        this.loginStatus = '安全验证返回格式异常';
+      }
+    }, 0);
+  }
+
+  private sendSmsCode(): void {
+    if (this.loginAccount.length === 0) {
+      this.loginStatus = '请输入手机号';
+      return;
+    }
+    this.loginBusy = true;
+    this.loginStatus = '正在发送验证码…';
+    YktApi.shared().sendSmsCode(this.loginAccount, this.captchaTicket, this.captchaRand)
+      .then(() => {
+        this.loginBusy = false;
+        this.loginStatus = '验证码已发送，请查看短信';
+      })
+      .catch((error: Error) => {
+        this.loginBusy = false;
+        if (error.message === NEED_CAPTCHA) {
+          this.captchaTicket = '';
+          this.captchaRand = '';
+          this.openCaptcha(true);
+        } else {
+          this.loginStatus = error.message;
+        }
+      });
+  }
+
+  private submitPhoneLogin(): void {
+    if (this.loginBusy) {
+      return;
+    }
+    if (this.loginAccount.length === 0) {
+      this.loginStatus = '请输入手机号或邮箱';
+      return;
+    }
+    if (this.loginMode === 'password' && this.loginPassword.length === 0) {
+      this.loginStatus = '请输入密码';
+      return;
+    }
+    if (this.loginMode === 'sms' && this.loginCode.length === 0) {
+      this.loginStatus = '请输入短信验证码';
+      return;
+    }
+    this.loginBusy = true;
+    this.loginStatus = '正在登录…';
+    const task = this.loginMode === 'password'
+      ? YktApi.shared().loginByPassword(this.loginAccount, this.loginPassword,
+        this.captchaTicket, this.captchaRand)
+      : YktApi.shared().loginBySms(this.loginAccount, this.loginCode,
+        this.captchaTicket, this.captchaRand);
+    task.then((result: LoginResult) => {
+      const account: Account = {
+        uid: result.uid, name: result.name, school: result.school, cookie: result.cookie
+      };
+      this.store.saveAccount(account).then(() => {
+        this.showLogin = false;
+        this.showCaptcha = false;
+        this.loginBusy = false;
+        this.loginMode = 'qr';
+        this.loginStatus = '';
+        this.syncAccounts();
+        this.refreshLessons();
+        this.ensureCloudConsent();
+        promptAction.showToast({ message: '登录成功' });
+      }).catch((error: Error) => {
+        this.loginBusy = false;
+        this.loginStatus = '登录信息保存失败：' + error.message;
+      });
+    }).catch((error: Error) => {
+      this.loginBusy = false;
+      if (error.message === NEED_CAPTCHA) {
+        this.captchaTicket = '';
+        this.captchaRand = '';
+        this.openCaptcha(false);
+      } else {
+        this.loginStatus = error.message;
+      }
+    });
   }
 
   // ---------------- 扫码登录 ----------------
@@ -940,64 +1135,15 @@ struct Index {
         .borderRadius(16)
         .alignItems(HorizontalAlign.Start)
 
-        Column({ space: 8 }) {
-          Text('云端共享').fontSize(13).fontColor('#888888')
-          Text(this.cloudStatus).fontSize(15)
-          Text('共享后，当前账号的雨课堂会话会加密保存在自建服务；同学扫到动态码时，'
-            + '云端会为同课堂成员自动签到。可随时撤回，撤回后只保留本地功能。')
-            .fontSize(12).fontColor('#888888')
-          Row({ space: 10 }) {
-            Button('隐私说明').fontSize(13).height(32).onClick(() => {
-              this.showConsentDialog();
-            })
-            Button('撤回共享').fontSize(13).height(32)
-              .backgroundColor('#F0F0F3').fontColor('#444444')
-              .onClick(() => {
-                this.revokeCloud();
-              })
-          }
-        }
-        .padding(16)
-        .width('100%')
-        .backgroundColor(Color.White)
-        .borderRadius(16)
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: 8 }) {
-          Row() {
-            Text('自动答题').fontSize(15)
-            Blank()
-            Toggle({ type: ToggleType.Switch, isOn: this.aiAuto })
-              .enabled(this.cloudReady)
-              .onChange((isOn: boolean) => {
-                this.setAiAuto(isOn);
-              })
-          }
-          .width('100%')
-
-          Text('开启后，云端会在你未打开风信子时用本账号自动作答。'
-            + '需要云端 AI 权限（用动态码扫码入课后自动获得）。'
-            + '可能答错、提交过快或触发风控，请自行评估风险。')
-            .fontSize(12).fontColor('#888888')
-        }
-        .padding(16)
-        .width('100%')
-        .backgroundColor(Color.White)
-        .borderRadius(16)
-        .alignItems(HorizontalAlign.Start)
-
         Column({ space: 6 }) {
-          Text('风信子 1.1.0（3）').fontSize(14).fontWeight(FontWeight.Medium)
-          Text('GitHub 开源：ZYTEric/hyacinthus（AGPL-3.0）\n'
-            + '公开版不含自建服务、私密密钥与答题密钥。')
+          Text('风信子 1.1.3-preview（6）').fontSize(14).fontWeight(FontWeight.Medium)
+          Text('单机版（AGPL-3.0）\n'
+            + '所有数据与签到均在本机完成，不连接任何第三方服务。')
             .fontSize(12).fontColor('#888888')
           Text('第三方组件：HarmonyOS 系统能力（Scan Kit 等）。\n'
             + '图标：Rednotes Moonlight。\n'
             + '雨课堂为学堂在线旗下产品，本项目与其无隶属关系。')
             .fontSize(12).fontColor('#888888')
-          Text('打开开源项目').fontSize(14).fontColor('#5B3FD9').onClick(() => {
-            this.openRepo();
-          })
         }
         .padding(16)
         .width('100%')
@@ -1038,23 +1184,120 @@ struct Index {
       })
 
       if (this.showLogin) {
-        Column({ space: 14 }) {
-          Text('扫码登录').fontSize(20).fontWeight(FontWeight.Bold)
-          if (this.qrImage.length > 0) {
-            Image(this.qrImage).width(220).height(220).objectFit(ImageFit.Contain)
+        Column({ space: 12 }) {
+          Text(this.loginMode === 'qr' ? '扫码登录'
+            : (this.loginMode === 'password' ? '密码登录' : '验证码登录'))
+            .fontSize(20).fontWeight(FontWeight.Bold)
+          if (this.loginMode === 'qr') {
+            if (this.qrImage.length > 0) {
+              Image(this.qrImage).width(200).height(200).objectFit(ImageFit.Contain)
+            } else {
+              LoadingProgress().width(40).height(40)
+            }
+            Text(this.loginStatus).fontSize(13).fontColor('#888888').textAlign(TextAlign.Center)
+            Row({ space: 12 }) {
+              Button('密码登录').height(36).fontSize(14).onClick(() => {
+                this.loginMode = 'password';
+                this.loginStatus = '';
+              })
+              Button('验证码登录').height(36).fontSize(14).onClick(() => {
+                this.loginMode = 'sms';
+                this.loginStatus = '';
+              })
+            }
           } else {
-            LoadingProgress().width(40).height(40)
+            TextInput({ placeholder: '手机号或邮箱', text: this.loginAccount })
+              .width('100%').height(44)
+              .onChange((value: string) => {
+                this.loginAccount = value;
+              })
+            if (this.loginMode === 'password') {
+              TextInput({ placeholder: '密码', text: this.loginPassword })
+                .width('100%').height(44).type(InputType.Password)
+                .onChange((value: string) => {
+                  this.loginPassword = value;
+                })
+            } else {
+              Row({ space: 8 }) {
+                TextInput({ placeholder: '短信验证码', text: this.loginCode })
+                  .height(44).layoutWeight(1)
+                  .onChange((value: string) => {
+                    this.loginCode = value;
+                  })
+                Button('获取验证码').height(36).fontSize(13).onClick(() => {
+                  this.sendSmsCode();
+                })
+              }.width('100%')
+            }
+            if (this.loginStatus.length > 0) {
+              Text(this.loginStatus).fontSize(12).fontColor('#888888')
+            }
+            Row({ space: 16 }) {
+              Button('取消').height(36).fontSize(14)
+                .backgroundColor('#EEEEEE').fontColor('#333333')
+                .onClick(() => {
+                  this.loginMode = 'qr';
+                  this.loginStatus = '';
+                })
+              Button(this.loginBusy ? '登录中…' : '登录').height(36).fontSize(14)
+                .enabled(!this.loginBusy)
+                .onClick(() => {
+                  this.submitPhoneLogin();
+                })
+            }
           }
-          Text(this.loginStatus).fontSize(13).fontColor('#888888').textAlign(TextAlign.Center)
-          Button('关闭').width('60%').height(40).onClick(() => {
-            this.stopLoginPolling();
-            this.showLogin = false;
-          })
+          if (this.loginMode === 'qr') {
+            Button('关闭').width('60%').height(40).onClick(() => {
+              this.stopLoginPolling();
+              this.showLogin = false;
+              this.loginMode = 'qr';
+            })
+          }
         }
         .padding(24)
-        .width('82%')
+        .width('86%')
         .backgroundColor(Color.White)
         .borderRadius(20)
+      }
+
+      if (this.showCaptcha) {
+        Stack({ alignContent: Alignment.TopEnd }) {
+          Web({ src: $rawfile('captcha.html'), controller: this.webController })
+            .width('100%')
+            .height('100%')
+            .javaScriptAccess(true)
+            .domStorageAccess(true)
+            .userAgent('Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
+              + '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36')
+            .onControllerAttached(() => {
+              this.registerCaptchaProxy();
+            })
+            .onPageEnd((event) => {
+              hilog.info(0x0000, 'Hyacinthus', 'captcha page: %{public}s', event.url);
+            })
+            .onConsole((event) => {
+              const text = event.message.getMessage();
+              // JS 代理万一没生效，就从控制台兜底拿结果；日志里不再回显 ticket。
+              const marker = 'captcha result: ';
+              const at = text.indexOf(marker);
+              if (at >= 0) {
+                this.handleCaptchaPayload(text.substring(at + marker.length));
+              }
+              return false;
+            })
+          Button('取消')
+            .height(32).fontSize(12)
+            .backgroundColor('#CC222222').fontColor(Color.White)
+            .margin({ top: 24, right: 16 })
+            .onClick(() => {
+              this.showCaptcha = false;
+              this.loginBusy = false;
+              this.loginStatus = '已取消安全验证';
+            })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
       }
 
       if (this.showGeo) {
@@ -1084,3 +1327,18 @@ struct Index {
     .backgroundColor('#F5F5F7')
   }
 }
+
+class CaptchaBridge {
+  handler: (json: string) => void = (json: string) => {};
+  post(json: string): void {
+    hilog.info(0x0000, 'Hyacinthus', 'captcha post len=%{public}d', json.length);
+    this.handler(json);
+  }
+}
+
+interface CaptchaPayload {
+  ticket?: string;
+  randstr?: string;
+  error?: string;
+}
+

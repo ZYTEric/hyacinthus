@@ -9,6 +9,8 @@ struct LoginView: View {
     @State private var image: UIImage?
     @State private var status = "正在获取二维码…"
     @State private var pollTask: Task<Void, Never>?
+    @State private var showPasswordLogin = false
+    @State private var showSmsLogin = false
 
     var body: some View {
         NavigationStack {
@@ -35,10 +37,17 @@ struct LoginView: View {
                     .multilineTextAlignment(.center)
                 Button("刷新二维码") { load() }
                     .buttonStyle(TonalButtonStyle())
+                HStack(spacing: 10) {
+                    Button("密码登录") { showPasswordLogin = true }
+                        .buttonStyle(TonalButtonStyle())
+                    Button("验证码登录") { showSmsLogin = true }
+                        .buttonStyle(TonalButtonStyle())
+                }
                 Spacer()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(24)
-            .background(Theme.background)
+            .background(Theme.background.ignoresSafeArea())
             .navigationTitle("扫码登录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -50,6 +59,18 @@ struct LoginView: View {
             .onDisappear {
                 pollTask?.cancel()
                 pollTask = nil
+            }
+            .sheet(isPresented: $showPasswordLogin) {
+                PasswordLoginView { account in
+                    onLogin(account)
+                    dismiss()
+                }
+            }
+            .sheet(isPresented: $showSmsLogin) {
+                SmsLoginView { account in
+                    onLogin(account)
+                    dismiss()
+                }
             }
         }
     }

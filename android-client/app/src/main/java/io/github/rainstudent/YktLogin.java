@@ -36,6 +36,11 @@ final class YktLogin {
         ExpiredException() { super("二维码已失效，请刷新"); }
     }
 
+    /** 雨课堂要求带腾讯防水墙 ticket/randstr，缺了会返回 50046。 */
+    static final class NeedCaptchaException extends IOException {
+        NeedCaptchaException() { super("需要完成安全验证"); }
+    }
+
     private static final String PREFS = "session";
 
     private YktLogin() {}
@@ -185,18 +190,132 @@ final class YktLogin {
     }
 
     private static Response postLogin(String site, String token) throws IOException {
-        HttpURLConnection connection = open(site, "/api/v3/user/login");
-        connection.setRequestMethod("POST");
-        connection.setRequestProperty("Content-Type", "application/json");
-        connection.setRequestProperty("x-client", "app");
-        connection.setRequestProperty("xtbz", "ykt");
-        connection.setReadTimeout(45000);
-        byte[] body;
         try {
-            body = new JSONObject().put("token", token).toString().getBytes(StandardCharsets.UTF_8);
+            // 扫码轮询会挂起 30 秒以上，必须用长读超时。
+            return postJson(site, "/api/v3/user/login", new JSONObject().put("token", token), 45000);
         } catch (JSONException e) {
             throw new IOException("无法构造登录请求", e);
         }
+    }
+
+    /**
+     * 发送短信登录验证码。ticket/randstr 由腾讯防水墙给出；缺省或过期会抛
+     * {@link NeedCaptchaException}（服务端 50046）。
+     */
+    static void sendSmsCode(String site, String phone, String ticket, String randstr)
+            throws IOException {
+        String number = phone == null ? "" : phone.trim();
+        if (!number.matches("1[0-9]{10}")) throw new IOException("请输入 11 位手机号");
+        JSONObject body = new JSONObject();
+        try {
+            body.put("phoneNumber", number)
+                    .put("email", "")
+                    .put("ticket", ticket == null ? "" : ticket)
+                    .put("rand", randstr == null ? "" : randstr);
+        } catch (JSONException e) {
+            throw new IOException("无法构造请求", e);
+        }
+        Response response = postJson(site, "/api/v3/user/code/send", body);
+        int code = response.json().optInt("code", -1);
+        if (code == 50046) throw new NeedCaptchaException();
+        if (code != 0) throw new IOException(message(response.json(), "验证码发送失败（" + code + "）"));
+    }
+
+    static Session loginBySms(Context context, String site, String phone, String smsCode,
+                              String ticket, String randstr) throws IOException {
+        String number = phone == null ? "" : phone.trim();
+        String codeText = smsCode == null ? "" : smsCode.trim();
+        if (!number.matches("1[0-9]{10}")) throw new IOException("请输入 11 位手机号");
+        if (codeText.isEmpty()) throw new IOException("请输入收到的验证码");
+
+        JSONObject verify = new JSONObject();
+        JSONObject login = new JSONObject();
+        try {
+            verify.put("phoneNumber", number)
+                    .put("email", "")
+                    .put("code", codeText)
+                    .put("ticket", ticket == null ? "" : ticket)
+                    .put("rand", randstr == null ? "" : randstr);
+            login.put("type", 3)
+                    .put("phoneNumber", number)
+                    .put("password", "")
+                    .put("email", "")
+                    .put("code", codeText)
+                    .put("pushDeviceId", deviceId(context))
+                    .put("ticket", ticket == null ? "" : ticket)
+                    .put("rand", randstr == null ? "" : randstr);
+        } catch (JSONException e) {
+            throw new IOException("无法构造请求", e);
+        }
+
+        Response checked = postJson(site, "/api/v3/user/code/verify", verify);
+        int checkCode = checked.json().optInt("code", -1);
+        if (checkCode == 50046) throw new NeedCaptchaException();
+        if (checkCode != 0) throw new IOException(message(checked.json(), "验证码错误"));
+
+        Response response = postJson(site, "/api/v3/user/login/app", login);
+        int code = response.json().optInt("code", -1);
+        if (code == 50046) throw new NeedCaptchaException();
+        if (code != 0) throw new IOException(message(response.json(), "登录失败（" + code + "）"));
+        return finish(context, site, response);
+    }
+
+    /** 账密登录：type=1，手机号/邮箱 + 密码，同样需要腾讯防水墙 ticket/randstr。 */
+    static Session loginByPassword(Context context, String site, String account, String password,
+                                   String ticket, String randstr) throws IOException {
+        String name = account == null ? "" : account.trim();
+        String secret = password == null ? "" : password;
+        if (name.isEmpty()) throw new IOException("请输入手机号或邮箱");
+        if (secret.isEmpty()) throw new IOException("请输入密码");
+
+        boolean phone = name.matches("1[0-9]{10}");
+        JSONObject body = new JSONObject();
+        try {
+            body.put("type", 1)
+                    .put("phoneNumber", phone ? name : "")
+                    .put("email", phone ? "" : name)
+                    .put("password", secret)
+                    .put("code", "")
+                    .put("pushDeviceId", deviceId(context))
+                    .put("ticket", ticket == null ? "" : ticket)
+                    .put("rand", randstr == null ? "" : randstr);
+        } catch (JSONException e) {
+            throw new IOException("无法构造请求", e);
+        }
+        Response response = postJson(site, "/api/v3/user/login/app", body);
+        int code = response.json().optInt("code", -1);
+        if (code == 50046) throw new NeedCaptchaException();
+        if (code != 0) throw new IOException(message(response.json(), "登录失败（" + code + "）"));
+        return finish(context, site, response);
+    }
+
+    private static String message(JSONObject json, String fallback) {
+        String text = json == null ? "" : json.optString("msg", json.optString("message", ""));
+        return text == null || text.trim().isEmpty() || "null".equals(text) ? fallback : text;
+    }
+
+    /** 登录请求附带的设备号；官方客户端用它做推送设备标识，这里保持安装期内稳定。 */
+    private static String deviceId(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE);
+        String id = prefs.getString("yktPushDeviceId", "");
+        if (id == null || id.trim().isEmpty()) {
+            id = java.util.UUID.randomUUID().toString().replace("-", "");
+            prefs.edit().putString("yktPushDeviceId", id).apply();
+        }
+        return id;
+    }
+
+    private static Response postJson(String site, String path, JSONObject payload) throws IOException {
+        return postJson(site, path, payload, 15000);
+    }
+
+    private static Response postJson(String site, String path, JSONObject payload, int readTimeoutMs)
+            throws IOException {
+        HttpURLConnection connection = open(site, path);
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setReadTimeout(readTimeoutMs);
+        byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
         connection.setDoOutput(true);
         connection.setFixedLengthStreamingMode(body.length);
         try (OutputStream output = connection.getOutputStream()) {
@@ -265,6 +384,8 @@ final class YktLogin {
         connection.setRequestProperty("systemversion", "16");
         connection.setRequestProperty("incremental", "14624737");
         connection.setRequestProperty("isphysicaldevice", "true");
+        connection.setRequestProperty("x-client", "app");
+        connection.setRequestProperty("xtbz", "ykt");
         return connection;
     }
 

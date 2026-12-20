@@ -1,5 +1,8 @@
 # 密钥、签名材料与本地私有资料
 notes/secrets.local.md
+# 本机测试账号（用户名/手机号/密码），绝不入库
+.env.local
+.env
 Huawei.txt
 风信子应用签名/
 *.jks
@@ -66,6 +69,9 @@ artifacts/
 
 # 本地备份（含完整历史，可能含敏感信息，绝不提交）
 .backup/
+
+# 现场抓取：动态二维码图片、手机截图，短时有效但不应入库
+captures/
 
 # 动态码 fan-out 服务本地数据与密钥
 server/data/

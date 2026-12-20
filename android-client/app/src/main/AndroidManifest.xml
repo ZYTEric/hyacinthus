@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 扫码是可选能力：声明为非必需，ChromeOS 等无相机设备也能安装 -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
@@ -12,7 +16,8 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/Theme.Hyacinthus"
         android:allowBackup="false" android:networkSecurityConfig="@xml/network_security_config">
-        <activity android:name="io.github.rainstudent.HomeActivity" android:exported="true">
+        <activity android:name="io.github.rainstudent.HomeActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -23,6 +28,8 @@
         <activity android:name="io.github.rainstudent.LessonActivity" android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name="io.github.rainstudent.GeoCheckinActivity" android:exported="false" />
+        <service android:name="io.github.rainstudent.AutoSignService"
+            android:exported="false" android:foregroundServiceType="dataSync" />
         <provider android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"
             android:exported="false" android:grantUriPermissions="true">

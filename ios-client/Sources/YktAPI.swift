@@ -3,6 +3,8 @@ import Foundation
 enum YktError: LocalizedError {
     case message(String)
     case dynamicQr
+    /// 雨课堂要求先过腾讯防水墙（50046）。
+    case needCaptcha
     /// 请求超时：请求可能已被服务端受理，不能当作"被拒绝"自动重发。
     case timeout
 
@@ -10,6 +12,7 @@ enum YktError: LocalizedError {
         switch self {
         case .message(let text): return text
         case .dynamicQr: return "需要扫描动态二维码"
+        case .needCaptcha: return "需要完成安全验证"
         case .timeout: return "网络超时，请稍后重试"
         }
     }
@@ -140,6 +143,35 @@ final class YktAPI {
             throw YktError.message("签到成功但未获得课堂令牌，请重试")
         }
         return entry
+    }
+
+    /// 巡课入口签到：source=91/92 不校验动态码 ticket，可直接写入名单（教师端标为「巡课」）。
+    func checkInByPatrol(lessonId: String, account: Account) async throws -> LessonEntry {
+        let profile = try await userProfile(cookie: account.cookie)
+        var lastError: Error = YktError.message("巡课签到失败")
+        for source in [91, 92] {
+            let body: [String: Any] = ["lessonId": lessonId, "source": source, "joinIfNotIn": true]
+            let request = makeRequest("/api/v3/lesson/checkin", method: "POST", cookie: account.cookie,
+                                      uid: profile.uid, app: true,
+                                      body: try JSONSerialization.data(withJSONObject: body))
+            do {
+                let (data, http) = try await send(request)
+                let root = try dictionary(data)
+                let code = root.int("code", -1)
+                if code == 0 {
+                    var entry = LessonEntry(lessonId: lessonId, lessonToken: "", bearer: "")
+                    if let payload = root["data"] as? [String: Any] {
+                        entry.lessonToken = payload.string("lessonToken", "lesson_token")
+                    }
+                    entry.bearer = header(http, "set-auth")
+                    return entry
+                }
+                lastError = YktError.message(checkinMessage(code))
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     /// 扫码后本机立即用 ticket 完成签到，返回课堂令牌。
@@ -480,31 +512,109 @@ final class YktAPI {
         let (data, http) = try await send(request)
         let root = try dictionary(data)
         let code = root.int("code", -1)
-        if code == 0 {
-            var cookie = mergeCookies("", cookies(from: http))
-            guard !cookie.isEmpty else {
-                throw YktError.message("登录未返回会话 Cookie，请重新扫码")
-            }
-            var uid = "", name = "", school = ""
-            if let profile = try? await userProfile(cookie: cookie) {
-                uid = profile.uid
-                name = profile.name
-                school = profile.school
-            }
-            if uid.isEmpty, let payload = root["data"] as? [String: Any] {
-                uid = payload.string("user_id", "id")
-                name = payload.string("name", "nickname")
-            }
-            guard !uid.isEmpty else {
-                throw YktError.message("登录成功但无法读取账号信息，请重试")
-            }
-            cookie = mergeCookies(cookie, [])
-            return LoginResult(cookie: cookie, uid: uid, name: name, school: school)
-        }
+        if code == 0 { return try await finishLogin(root, http) }
         if code == 50400 { throw YktError.message("二维码已过期，请刷新") }
         if [50001, 50002, 50000, -1].contains(code) { return nil }
         let message = root.string("msg", "message")
         throw YktError.message(message.isEmpty ? "登录失败（\(code)）" : message)
+    }
+
+    // MARK: - Phone login（短信 / 密码，均需腾讯防水墙 ticket）
+
+    func sendSmsCode(phone: String, ticket: String, randstr: String) async throws {
+        let body: [String: Any] = [
+            "phoneNumber": phone, "email": "", "ticket": ticket, "rand": randstr,
+        ]
+        let request = makeRequest("/api/v3/user/code/send", method: "POST", app: true,
+                                  body: try JSONSerialization.data(withJSONObject: body))
+        let (data, _) = try await send(request)
+        let root = try dictionary(data)
+        let code = root.int("code", -1)
+        if code == 50046 { throw YktError.needCaptcha }
+        guard code == 0 else {
+            let message = root.string("msg", "message")
+            throw YktError.message(message.isEmpty ? "验证码发送失败（\(code)）" : message)
+        }
+    }
+
+    func loginBySms(phone: String, code: String, ticket: String,
+                    randstr: String) async throws -> LoginResult {
+        let verifyBody: [String: Any] = [
+            "phoneNumber": phone, "email": "", "code": code, "ticket": ticket, "rand": randstr,
+        ]
+        let verify = makeRequest("/api/v3/user/code/verify", method: "POST", app: true,
+                                 body: try JSONSerialization.data(withJSONObject: verifyBody))
+        let (verifyData, _) = try await send(verify)
+        let verifyRoot = try dictionary(verifyData)
+        let verifyCode = verifyRoot.int("code", -1)
+        if verifyCode == 50046 { throw YktError.needCaptcha }
+        guard verifyCode == 0 else {
+            let message = verifyRoot.string("msg", "message")
+            throw YktError.message(message.isEmpty ? "验证码错误" : message)
+        }
+        let body: [String: Any] = [
+            "type": 3, "phoneNumber": phone, "password": "", "email": "",
+            "code": code, "pushDeviceId": deviceId(), "ticket": ticket, "rand": randstr,
+        ]
+        return try await appLogin(body)
+    }
+
+    func loginByPassword(account: String, password: String, ticket: String,
+                         randstr: String) async throws -> LoginResult {
+        let isPhone = account.range(of: "^1[0-9]{10}$", options: .regularExpression) != nil
+        let body: [String: Any] = [
+            "type": 1,
+            "phoneNumber": isPhone ? account : "",
+            "email": isPhone ? "" : account,
+            "password": password, "code": "", "pushDeviceId": deviceId(),
+            "ticket": ticket, "rand": randstr,
+        ]
+        return try await appLogin(body)
+    }
+
+    private func appLogin(_ body: [String: Any]) async throws -> LoginResult {
+        let request = makeRequest("/api/v3/user/login/app", method: "POST", app: true,
+                                  body: try JSONSerialization.data(withJSONObject: body))
+        let (data, http) = try await send(request)
+        let root = try dictionary(data)
+        let code = root.int("code", -1)
+        if code == 50046 { throw YktError.needCaptcha }
+        guard code == 0 else {
+            let message = root.string("msg", "message")
+            throw YktError.message(message.isEmpty ? "登录失败（\(code)）" : message)
+        }
+        return try await finishLogin(root, http)
+    }
+
+    private func deviceId() -> String {
+        let key = "yktPushDeviceId"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        UserDefaults.standard.set(id, forKey: key)
+        return id
+    }
+
+    private func finishLogin(_ root: [String: Any],
+                             _ http: HTTPURLResponse) async throws -> LoginResult {
+        var cookie = mergeCookies("", cookies(from: http))
+        guard !cookie.isEmpty else {
+            throw YktError.message("登录未返回会话 Cookie，请重新登录")
+        }
+        var uid = "", name = "", school = ""
+        if let profile = try? await userProfile(cookie: cookie) {
+            uid = profile.uid
+            name = profile.name
+            school = profile.school
+        }
+        if uid.isEmpty, let payload = root["data"] as? [String: Any] {
+            uid = payload.string("user_id", "id")
+            name = payload.string("name", "nickname")
+        }
+        guard !uid.isEmpty else {
+            throw YktError.message("登录成功但无法读取账号信息，请重试")
+        }
+        cookie = mergeCookies(cookie, [])
+        return LoginResult(cookie: cookie, uid: uid, name: name, school: school)
     }
 
     // MARK: - Helpers

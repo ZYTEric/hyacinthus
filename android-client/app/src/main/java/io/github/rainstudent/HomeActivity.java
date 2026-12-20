@@ -4,11 +4,14 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -32,9 +35,11 @@ import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,11 +65,6 @@ public final class HomeActivity extends AppCompatActivity {
     private TextView accountTitle;
     private TextView accountDetail;
     private TextView nodeDetail;
-    private TextView cloudDetail;
-    private TextView selfServerDetail;
-    private MaterialSwitch aiSwitch;
-    private TextView aiHint;
-    private boolean aiBinding;
     private final List<View> tabs = new ArrayList<>();
     private int currentTab;
     private boolean busy;
@@ -72,15 +72,17 @@ public final class HomeActivity extends AppCompatActivity {
     private int lessonsGeneration;
     /** 当前列表对应的账号，用于在点击卡片时复核。 */
     private String lessonsAccount = "";
-    private boolean consentChecked;
-    private final Set<String> cloudPolling = new HashSet<>();
     private QrScanDialog scanDialog;
     private RainClassroom.Lesson pendingScanLesson;
     private String pendingScanSite;
+    private MaterialSwitch autoSignSwitch;
+    private MaterialSwitch patrolSignSwitch;
+    private TextView signDelayDetail;
+    private TextView signDelayButton;
+    private boolean signBinding;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        Telemetry.init(this);
         Ui.applyTheme(this);
         ui = Ui.of(this);
         site = getSharedPreferences("app", MODE_PRIVATE)
@@ -115,17 +117,18 @@ public final class HomeActivity extends AppCompatActivity {
 
     @Override protected void onResume() {
         super.onResume();
-        if (consentChecked) return;
-        consentChecked = true;
-        YktLogin.Session session = YktLogin.load(this);
-        if (session != null) {
-            if (!Cloud.consentDecided(this, session.userId())) {
-                showConsentDialog(session, null);
-            } else if (Cloud.consentAgreed(this, session.userId())) {
-                syncSessionSilently(session);
-            }
-        }
-        Ota.check(this);
+        refreshSignUi();
+        AutoSignService.sync(this);
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+    }
+
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // 扫码过程中旋转屏幕只调整布局，不销毁扫码弹窗，避免中断正在上传的二维码与云端窗口轮询。
+        if (scanDialog != null) scanDialog.onConfigurationChanged();
     }
 
     /** Restore the saved app session into the WebView cookie store after a process restart. */
@@ -290,53 +293,45 @@ public final class HomeActivity extends AppCompatActivity {
         node.addView(nodeActions);
         page.addView(node);
 
-        page.addView(section("云端共享"));
-        LinearLayout cloud = card();
-        cloudDetail = ui.body(this, "仅本地模式", ui.onSurface, 15);
-        cloud.addView(cloudDetail);
-        TextView cloudHint = ui.body(this,
-                "共享后，当前账号的雨课堂会话会加密保存在自建服务；同学扫到动态码时，"
-                        + "云端会为同课堂成员自动签到，同时解锁 AI 辅助。可随时撤回，撤回后只保留本地功能。",
-                ui.onSurfaceVariant, 12);
-        cloudHint.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 10));
-        cloud.addView(cloudHint);
-        LinearLayout cloudRow = new LinearLayout(this);
-        cloudRow.setGravity(Gravity.CENTER_VERTICAL);
-        cloudRow.addView(ui.filled(this, "隐私说明", this::showPrivacy));
-        cloudRow.addView(ui.text(this, "撤回共享", this::revokeSharing));
-        cloud.addView(cloudRow);
-        page.addView(cloud);
-
-        if (!BuildConfig.CLOUD_BUILTIN) {
-            page.addView(section("自建服务"));
-            LinearLayout self = card();
-            selfServerDetail = ui.body(this, "未配置", ui.onSurface, 15);
-            self.addView(selfServerDetail);
-            TextView selfHint = ui.body(this,
-                    "开源版不内置任何服务地址。部署 server/ 后填写你的服务地址即可启用云端签到。",
-                    ui.onSurfaceVariant, 12);
-            selfHint.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
-            self.addView(selfHint);
-            self.addView(ui.text(this, "设置地址", this::editCustomServer));
-            page.addView(self);
-        }
-
-        page.addView(section("AI 辅助"));
-        LinearLayout ai = card();
-        LinearLayout aiRow = new LinearLayout(this);
-        aiRow.setGravity(Gravity.CENTER_VERTICAL);
-        aiRow.addView(ui.body(this, "自动答题", ui.onSurface, 15),
+        page.addView(section("课堂签到"));
+        LinearLayout sign = card();
+        LinearLayout autoRow = new LinearLayout(this);
+        autoRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoRow.addView(ui.body(this, "自动签到", ui.onSurface, 15),
                 new LinearLayout.LayoutParams(0, -2, 1));
-        aiSwitch = new MaterialSwitch(this);
-        aiRow.addView(aiSwitch);
-        ai.addView(aiRow);
-        aiHint = ui.body(this, "开启后，云端会在你未打开风信子时用本账号自动作答。"
-                + "需要云端 AI 权限（用动态码扫码入课后自动获得）。"
-                + "可能答错、提交过快或触发风控，请自行评估风险。", ui.onSurfaceVariant, 12);
-        aiHint.setPadding(0, Ui.dp(this, 4), 0, 0);
-        ai.addView(aiHint);
-        aiSwitch.setOnCheckedChangeListener((button, checked) -> setAiAuto(checked));
-        page.addView(ai);
+        autoSignSwitch = new MaterialSwitch(this);
+        autoRow.addView(autoSignSwitch);
+        sign.addView(autoRow);
+        TextView autoHint = ui.body(this,
+                "检测到正在上课的课堂后，按设定的延迟在本机自动签到；页面挂起或退到后台也会继续执行。"
+                        + "默认关闭，需同时开启巡课签到。",
+                ui.onSurfaceVariant, 12);
+        autoHint.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
+        sign.addView(autoHint);
+
+        LinearLayout patrolRow = new LinearLayout(this);
+        patrolRow.setGravity(Gravity.CENTER_VERTICAL);
+        patrolRow.addView(ui.body(this, "巡课签到", ui.onSurface, 15),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        patrolSignSwitch = new MaterialSwitch(this);
+        patrolRow.addView(patrolSignSwitch);
+        sign.addView(patrolRow);
+        TextView patrolHint = ui.body(this,
+                "允许用「巡课」入口签到，不需要扫码。教师端名单会标成「巡课」，"
+                        + "关闭后自动签到不会执行。",
+                ui.onSurfaceVariant, 12);
+        patrolHint.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
+        sign.addView(patrolHint);
+
+        signDelayDetail = ui.body(this, "", ui.onSurface, 14);
+        signDelayDetail.setPadding(0, Ui.dp(this, 6), 0, 0);
+        sign.addView(signDelayDetail);
+        signDelayButton = ui.text(this, "设置签到延迟", this::chooseSignDelay);
+        sign.addView(signDelayButton);
+        page.addView(sign);
+
+        autoSignSwitch.setOnCheckedChangeListener((button, checked) -> setAutoSign(checked));
+        patrolSignSwitch.setOnCheckedChangeListener((button, checked) -> setPatrolSign(checked));
 
         page.addView(section("网页"));
         LinearLayout web = card();
@@ -361,20 +356,17 @@ public final class HomeActivity extends AppCompatActivity {
         LinearLayout about = card();
         about.addView(ui.body(this, "风信子 " + BuildConfig.VERSION_NAME
                 + "（" + BuildConfig.VERSION_CODE + "）", ui.onSurface, 14));
-        about.addView(ui.body(this, "GitHub 开源：ZYTEric/hyacinthus（AGPL-3.0）\n"
-                        + "公开版不含自建服务、私密密钥与答题密钥。",
+        about.addView(ui.body(this, "单机版（AGPL-3.0）\n"
+                        + "所有数据与签到均在本机完成，不连接任何第三方服务。",
                 ui.onSurfaceVariant, 12));
         about.addView(ui.body(this, "第三方组件：ZXing（Apache-2.0）、"
                         + "AndroidX / CameraX / Material Components（Apache-2.0）。\n"
                         + "图标：Rednotes Moonlight。\n"
                         + "雨课堂为学堂在线旗下产品，本项目与其无隶属关系。",
                 ui.onSurfaceVariant, 12));
-        LinearLayout aboutActions = new LinearLayout(this);
-        aboutActions.setPadding(0, Ui.dp(this, 8), 0, 0);
-        aboutActions.addView(ui.text(this, "打开开源项目", this::openRepo));
-        about.addView(aboutActions);
         page.addView(about);
 
+        refreshSignUi();
         scroll.addView(page);
         return scroll;
     }
@@ -427,7 +419,6 @@ public final class HomeActivity extends AppCompatActivity {
                     for (RainClassroom.Lesson lesson : lessons) {
                         lessonsList.addView(lessonCard(lesson));
                     }
-                    syncClassrooms(lessons);
                 });
             } catch (IOException e) {
                 runOnUiThread(() -> {
@@ -441,16 +432,21 @@ public final class HomeActivity extends AppCompatActivity {
 
     private View lessonCard(RainClassroom.Lesson lesson) {
         LinearLayout card = card();
-        card.addView(ui.title(this, lesson.title(), 17));
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.TOP);
+        TextView title = ui.title(this, lesson.title(), 17);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(ui.text(this, "网页", () ->
+                openUrl(site + "/lesson/student/v3/" + lesson.id())));
+        card.addView(header, new LinearLayout.LayoutParams(-1, -2));
         TextView id = ui.body(this, "课堂编号 " + lesson.id(), ui.onSurfaceVariant, 12);
         id.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
         card.addView(id);
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER_VERTICAL);
         actions.addView(ui.filled(this, "进入课堂", () -> enterLesson(lesson, MODE_LESSON)));
-        actions.addView(ui.tonal(this, "签到", () -> enterLesson(lesson, MODE_CHECKIN)));
+        actions.addView(ui.tonal(this, "仅签到", () -> enterLesson(lesson, MODE_CHECKIN)));
         actions.addView(ui.text(this, "位置签到（实验性）", () -> enterLesson(lesson, MODE_GEO)));
-        actions.addView(ui.text(this, "网页", () -> openUrl(site + "/lesson/student/v3/" + lesson.id())));
         android.widget.HorizontalScrollView actionScroll = new android.widget.HorizontalScrollView(this);
         actionScroll.setHorizontalScrollBarEnabled(false);
         actionScroll.addView(actions);
@@ -475,13 +471,6 @@ public final class HomeActivity extends AppCompatActivity {
         busy = true;
         String activeSite = site;
         io.execute(() -> {
-            if (mode == MODE_CHECKIN && alreadyCheckedIn(lesson)) {
-                runOnUiThread(() -> {
-                    busy = false;
-                    showCheckedInDialog(lesson, activeSite);
-                });
-                return;
-            }
             try {
                 LessonSession.Entry entry =
                         RainClassroom.enterLesson(getApplicationContext(), activeSite, lesson);
@@ -493,7 +482,9 @@ public final class HomeActivity extends AppCompatActivity {
                         new AlertDialog.Builder(this).setTitle("签到结果")
                                 .setMessage("雨课堂已接受签到请求，可以在教师名单核对考勤。")
                                 .setPositiveButton("知道了", null)
-                                .setNeutralButton("打开网页", (dialog, which) -> openUrl(
+                                .setNeutralButton("仍要扫描二维码", (dialog, which) ->
+                                        showQrScanDialog(lesson, activeSite))
+                                .setNegativeButton("打开网页", (dialog, which) -> openUrl(
                                         activeSite + "/lesson/student/v3/" + lesson.id()))
                                 .show();
                     } else {
@@ -509,7 +500,7 @@ public final class HomeActivity extends AppCompatActivity {
                     busy = false;
                     showQrScanDialog(lesson, activeSite);
                 });
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 String message = e.getMessage() == null ? "操作失败" : e.getMessage();
                 runOnUiThread(() -> {
                     busy = false;
@@ -518,29 +509,6 @@ public final class HomeActivity extends AppCompatActivity {
                 });
             }
         });
-    }
-
-    /** 云端记录里当前课堂已经签到成功（15 分钟内）。 */
-    private boolean alreadyCheckedIn(RainClassroom.Lesson lesson) {
-        YktLogin.Session session = YktLogin.load(this);
-        if (session == null || !Cloud.registered(this, session.userId())) return false;
-        try {
-            Cloud.Checkin checkin = Cloud.lastCheckin(getApplicationContext(), session.userId());
-            return checkin != null && checkin.ok()
-                    && lesson.id().equals(checkin.classroomId())
-                    && System.currentTimeMillis() - checkin.at() < 15 * 60 * 1000L;
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    private void showCheckedInDialog(RainClassroom.Lesson lesson, String activeSite) {
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("已签到")
-                .setMessage("云端已为当前账号完成签到。")
-                .setNegativeButton("知道了", null)
-                .setPositiveButton("仍要扫码签到", (dialog, which) -> showQrScanDialog(lesson, activeSite))
-                .show();
     }
 
     private void refreshCourseware() {
@@ -592,131 +560,173 @@ public final class HomeActivity extends AppCompatActivity {
                     + (count > 1 ? " · 本机 " + count + " 个账号" : ""));
         }
         nodeDetail.setText(site);
-        YktLogin.Session current = YktLogin.load(this);
-        if (current == null) {
-            cloudDetail.setText("未登录");
-        } else if (Cloud.consentAgreed(this, current.userId())) {
-            cloudDetail.setText(Cloud.registered(this, current.userId())
-                    ? "已共享到云端" : "已同意共享，等待同步…");
-        } else if (Cloud.consentDecided(this, current.userId())) {
-            cloudDetail.setText("仅本地模式");
-        } else {
-            cloudDetail.setText("尚未选择共享方式");
-        }
-        if (selfServerDetail != null) {
-            String custom = Cloud.customServer(this);
-            selfServerDetail.setText(custom.trim().isEmpty() ? "未配置" : custom);
-        }
-        if (aiSwitch != null) {
-            boolean usable = current != null && Cloud.consentAgreed(this, current.userId())
-                    && Cloud.registered(this, current.userId());
-            boolean enabled = current != null && getSharedPreferences("app", MODE_PRIVATE)
-                    .getBoolean("aiAuto:" + current.userId(), false);
-            aiBinding = true;
-            aiSwitch.setEnabled(usable);
-            aiSwitch.setChecked(usable && enabled);
-            aiBinding = false;
-            if (current == null) {
-                aiHint.setText("登录后可设置云端自动答题。");
-            } else if (!Cloud.consentAgreed(this, current.userId())) {
-                aiHint.setText("需先开启云端共享，自动答题才能由云端执行。");
-            } else if (!Cloud.registered(this, current.userId())) {
-                aiHint.setText("正在同步会话，稍后即可开启。");
-            } else {
-                aiHint.setText("开启后，云端会在你未打开风信子时用本账号自动作答。"
-                        + "需要云端 AI 权限（用动态码扫码入课后自动获得）。"
-                        + "可能答错、提交过快或触发风控，请自行评估风险。");
-                fetchAiStatus(current.userId());
-            }
-        }
+        refreshSignUi();
     }
 
-    /** 查询云端 AI 权限并更新说明文字。 */
-    private void fetchAiStatus(String userId) {
-        io.execute(() -> {
-            try {
-                Cloud.AiStatus status = Cloud.aiStatus(getApplicationContext(), userId);
-                runOnUiThread(() -> {
-                    if (aiHint == null) return;
-                    YktLogin.Session session = YktLogin.load(this);
-                    if (session == null || !session.userId().equals(userId)) return;
-                    if (status.granted()) {
-                        String detail = "";
-                        if (!status.persistent() && status.issuedAt() > 0) {
-                            SimpleDateFormat clock = new SimpleDateFormat("HH:mm", Locale.CHINA);
-                            detail = "（" + clock.format(new Date(status.issuedAt())) + " 扫码获得"
-                                    + (status.until() > 0
-                                    ? "，" + clock.format(new Date(status.until())) + " 到期" : "")
-                                    + "）";
-                        }
-                        String scope = status.persistent() ? "常驻云端 AI 权限" : "本节课云端 AI 权限";
-                        aiHint.setText("当前已获得" + scope + detail + "。开启后，云端会在你未打开风信子时"
-                                + "用本账号自动作答。可能答错、提交过快或触发风控，请自行评估风险。");
-                    } else {
-                        aiHint.setText("当前未获得云端 AI 权限，扫码入课后自动获得。"
-                                + "开启后，云端会在你未打开风信子时用本账号自动作答。"
-                                + "可能答错、提交过快或触发风控，请自行评估风险。");
-                    }
-                });
-            } catch (IOException ignored) {
-                // 离线时保留通用说明
-            }
-        });
-    }
-
-    private void setAiAuto(boolean enabled) {
-        if (aiBinding) return;
+    /** 两盏签到开关的联动与可用性：自动签到在本机独立运行；巡课需自动，延迟需巡课。 */
+    private void refreshSignUi() {
         YktLogin.Session session = YktLogin.load(this);
-        if (session == null) return;
-        getSharedPreferences("app", MODE_PRIVATE).edit()
-                .putBoolean("aiAuto:" + session.userId(), enabled).apply();
-        toast(enabled ? "已开启云端自动答题" : "已关闭云端自动答题");
-        io.execute(() -> {
-            try {
-                Cloud.setPrefs(getApplicationContext(), session.userId(), enabled);
-            } catch (IOException ignored) {
-                // 网络恢复后下次切换会再同步
-            }
-        });
+        String uid = session == null ? "" : session.userId();
+        boolean logged = session != null;
+        boolean auto = logged && SignPrefs.auto(this, uid);
+        boolean patrol = auto && SignPrefs.patrol(this, uid);
+        int delay = SignPrefs.delay(this, uid);
+        signBinding = true;
+        if (autoSignSwitch != null) {
+            autoSignSwitch.setEnabled(logged);
+            autoSignSwitch.setChecked(auto);
+        }
+        if (patrolSignSwitch != null) {
+            patrolSignSwitch.setEnabled(auto);
+            patrolSignSwitch.setChecked(patrol);
+        }
+        if (signDelayDetail != null) {
+            signDelayDetail.setText("签到延迟 " + delay + " 秒"
+                    + (patrol ? "" : auto ? "（巡课签到未开启，不会执行）" : "（自动签到已关闭）"));
+        }
+        if (signDelayButton != null) {
+            signDelayButton.setEnabled(patrol);
+            signDelayButton.setAlpha(patrol ? 1f : 0.45f);
+        }
+        signBinding = false;
     }
 
-    private void editCustomServer() {
-        EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
-        input.setSingleLine(true);
-        input.setHint("https://your-server.example");
-        input.setText(Cloud.customServer(this));
-        input.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+    private void setAutoSign(boolean enabled) {
+        if (signBinding) return;
+        YktLogin.Session session = YktLogin.load(this);
+        if (session == null) {
+            refreshSignUi();
+            return;
+        }
+        String uid = session.userId();
+        if (enabled && !getSharedPreferences("app", MODE_PRIVATE)
+                .getBoolean("autoSignAck:" + uid, false)) {
+            // 首次开启先停止开关的视觉状态，等用户在弹窗里明确同意后再落地。
+            refreshSignUi();
+            showAutoSignRisk(uid);
+            return;
+        }
+        applyAutoSign(uid, enabled);
+    }
+
+    private void showAutoSignRisk(String uid) {
         new MaterialAlertDialogBuilder(this)
-                .setTitle("自建服务地址")
-                .setView(input)
+                .setTitle("确认开启自动签到")
+                .setMessage("开启后，本机检测到正在进行的课堂时，会按设定延迟以「巡课」入口自动签到。\n\n"
+                        + "· 教师端考勤名单会把记录标为「巡课」，与扫码签到不同；\n"
+                        + "· 自动签到可能因网络、课堂状态或风控失败，不保证成功；\n"
+                        + "· 本机会保持自动签到服务运行，页面挂起、锁屏或退到后台仍会执行（通知栏会显示常驻通知）；\n"
+                        + "· 每节课每个账号只尝试一次，延迟越短写入越早。\n\n"
+                        + "请确认你了解并接受上述影响。")
                 .setNegativeButton("取消", null)
-                .setNeutralButton("清除", (dialog, which) -> applyCustomServer(""))
-                .setPositiveButton("保存", (dialog, which) ->
-                        applyCustomServer(input.getText().toString()))
+                .setPositiveButton("同意并开启", (dialog, which) -> {
+                    getSharedPreferences("app", MODE_PRIVATE).edit()
+                            .putBoolean("autoSignAck:" + uid, true).apply();
+                    applyAutoSign(uid, true);
+                })
                 .show();
     }
 
-    private void applyCustomServer(String raw) {
-        String url = raw == null ? "" : raw.trim();
-        if (!url.isEmpty() && !url.matches("https?://[^\\s]+")) {
-            toast("地址需以 http:// 或 https:// 开头");
+    private void applyAutoSign(String uid, boolean enabled) {
+        SignPrefs.setAuto(this, uid, enabled);
+        if (!enabled) SignPrefs.setPatrol(this, uid, false);
+        refreshSignUi();
+        AutoSignService.sync(this);
+        if (enabled) {
+            toast("已开启自动签到，延迟 " + SignPrefs.delay(this, uid) + " 秒");
+        } else {
+            toast("已关闭自动签到");
+        }
+    }
+
+    private void setPatrolSign(boolean enabled) {
+        if (signBinding) return;
+        YktLogin.Session session = YktLogin.load(this);
+        if (session == null) {
+            refreshSignUi();
             return;
         }
-        while (url.endsWith("/")) url = url.substring(0, url.length() - 1);
-        Cloud.setCustomServer(this, url);
-        android.content.SharedPreferences prefs = getSharedPreferences("app", MODE_PRIVATE);
-        android.content.SharedPreferences.Editor editor = prefs.edit();
-        for (String key : prefs.getAll().keySet()) {
-            if (key.startsWith("cloudToken:")) editor.remove(key);
+        String uid = session.userId();
+        if (enabled && !SignPrefs.auto(this, uid)) {
+            toast("请先开启自动签到");
+            refreshSignUi();
+            return;
         }
-        editor.apply();
-        toast(url.isEmpty() ? "已清除自建服务" : "已保存自建服务");
-        refreshSettings();
+        SignPrefs.setPatrol(this, uid, enabled);
+        refreshSignUi();
+        AutoSignService.sync(this);
+        toast(enabled ? "自动签到时将使用巡课入口" : "自动签到已停用巡课入口");
+    }
+
+    private void chooseSignDelay() {
         YktLogin.Session session = YktLogin.load(this);
-        if (session != null && Cloud.consentAgreed(this, session.userId())) {
-            syncSessionSilently(session);
+        if (session == null) {
+            toast("请先登录");
+            return;
         }
+        String uid = session.userId();
+        if (!SignPrefs.auto(this, uid) || !SignPrefs.patrol(this, uid)) {
+            toast("请先开启自动签到与巡课签到");
+            return;
+        }
+        int current = SignPrefs.delay(this, uid);
+        String[] labels = {"25 秒（最早）", "30 秒（推荐）", "45 秒", "60 秒", "90 秒（最稳）"};
+        int[] values = {25, 30, 45, 60, 90};
+        int checked = 1;
+        for (int i = 0; i < values.length; i++) if (values[i] == current) checked = i;
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("签到延迟")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    SignPrefs.setDelay(this, uid, values[which]);
+                    refreshSignUi();
+                    dialog.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmPatrolSign(RainClassroom.Lesson lesson) {
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("使用巡课入口签到")
+                .setMessage("会以「巡课」身份写入考勤名单，教师端显示为巡课。确定现在签到吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("签到", (dialog, which) -> runPatrolSign(lesson))
+                .show();
+    }
+
+    private void runPatrolSign(RainClassroom.Lesson lesson) {
+        if (busy) return;
+        YktLogin.Session current = YktLogin.load(this);
+        if (current == null) {
+            toast("请先在设置中登录");
+            showTab(2);
+            return;
+        }
+        busy = true;
+        String activeSite = site;
+        io.execute(() -> {
+            try {
+                RainClassroom.checkInByPatrol(getApplicationContext(), activeSite, lesson.id());
+                runOnUiThread(() -> {
+                    busy = false;
+                    QrScanDialog dialog = scanDialog;
+                    scanDialog = null;
+                    if (dialog != null) dialog.dismiss();
+                    toast("已通过巡课入口签到");
+                    refreshLessons();
+                    if (isFinishing() || isDestroyed()) return;
+                    Intent intent = new Intent(this, LessonActivity.class);
+                    intent.putExtra("site", activeSite);
+                    intent.putExtra("lessonId", lesson.id());
+                    startActivity(intent);
+                });
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    toast(e.getMessage() == null ? "签到失败" : e.getMessage());
+                });
+            }
+        });
     }
 
     private void login() {
@@ -745,12 +755,11 @@ public final class HomeActivity extends AppCompatActivity {
         refreshSettings();
         refreshLessons();
         YktLogin.Session session = YktLogin.load(this);
-        if (session == null) return;
-        if (!Cloud.consentDecided(this, session.userId())) {
-            showConsentDialog(session, null);
-        } else if (Cloud.consentAgreed(this, session.userId())) {
-            syncSessionSilently(session);
+        if (session == null) {
+            AutoSignService.stop(this);
+            return;
         }
+        AutoSignService.sync(this);
     }
 
     private void switchAccount() {
@@ -798,6 +807,7 @@ public final class HomeActivity extends AppCompatActivity {
                         CookieManager.getInstance().removeAllCookies(null);
                         CookieManager.getInstance().flush();
                         LessonSession.clearAll();
+                        AutoSignService.stop(this);
                         toast("已退出登录");
                         refreshSettings();
                         refreshLessons();
@@ -805,53 +815,7 @@ public final class HomeActivity extends AppCompatActivity {
                 }).show();
     }
 
-    private void syncClassrooms(List<RainClassroom.Lesson> lessons) {
-        List<String> base = new ArrayList<>();
-        collectClassroomIds(lessons, base);
-        syncCloudPool(base);
-    }
-
-    /**
-     * 把一组课堂登记到本机所有已同意共享的账号名下。
-     * 关键点：并集而不是各账号各拉各的列表——小号常常还没进过这节课，
-     * 各自拉 on-lesson 拿到空列表就会退出，云端代签池里因此只剩扫码者本人。
-     */
-    private void syncCloudPool(List<String> baseIds) {
-        io.execute(() -> {
-            YktLogin.Session active = YktLogin.load(this);
-            for (YktLogin.Session account : YktLogin.accounts(this)) {
-                if (!Cloud.consentAgreed(this, account.userId())) continue;
-                List<String> ids = new ArrayList<>(baseIds);
-                if (active == null || !account.userId().equals(active.userId())) {
-                    try {
-                        List<String> own = new ArrayList<>();
-                        collectClassroomIds(RainClassroom.activeLessons(
-                                getApplicationContext(), site, account), own);
-                        for (String id : own) {
-                            if (!ids.contains(id)) ids.add(id);
-                        }
-                    } catch (IOException ignored) {
-                        // 该账号自己的列表拿不到，仍用并集登记
-                    }
-                }
-                try {
-                    // 即使这次的列表为空也注册一次：没有 clientToken 的账号永远不会被代签。
-                    Cloud.syncSession(getApplicationContext(), account, ids);
-                } catch (IOException ignored) {
-                    // 网络恢复后下次刷新课堂会再同步
-                }
-            }
-        });
-    }
-
-    private static void collectClassroomIds(List<RainClassroom.Lesson> lessons, List<String> ids) {
-        for (RainClassroom.Lesson lesson : lessons) {
-            ids.add(lesson.id());
-            if (!lesson.classroomId().trim().isEmpty()) ids.add(lesson.classroomId());
-        }
-    }
-
-    /** 直接在当前页弹出扫码框；同时继续等待云端代签。 */
+    /** 直接在当前页弹出扫码框。 */
     private void showQrScanDialog(RainClassroom.Lesson lesson, String activeSite) {
         YktLogin.Session session = YktLogin.load(this);
         if (session == null) {
@@ -866,24 +830,26 @@ public final class HomeActivity extends AppCompatActivity {
             return;
         }
         openScanDialog(lesson, activeSite);
-        waitCloudCheckin(lesson, MODE_LESSON);
     }
 
     private void openScanDialog(RainClassroom.Lesson lesson, String activeSite) {
-        if (scanDialog != null) return;
-        // 扫码发起云端 fan-out 之前，先把这节课登记到本机所有已同意共享的账号名下，
-        // 否则云端只认识扫码者，其他账号不会被代签。
-        List<String> base = new ArrayList<>();
-        base.add(lesson.id());
-        if (!lesson.classroomId().trim().isEmpty()) base.add(lesson.classroomId());
-        syncCloudPool(base);
-        scanDialog = QrScanDialog.show(this, activeSite, lesson.id(), lessonId -> {
+        // 上一次扫码框被关闭后引用可能还没清掉；只有仍在显示才拦截，否则视为已关闭重新弹出。
+        if (scanDialog != null) {
+            if (scanDialog.isShowing()) return;
+            scanDialog = null;
+        }
+        QrScanDialog created = QrScanDialog.show(this, activeSite, lesson.id(),
+                lesson.classroomId(), lessonId -> {
             scanDialog = null;
             if (lessonId == null || lessonId.trim().isEmpty()) return;
             Intent intent = new Intent(this, LessonActivity.class);
             intent.putExtra("site", activeSite);
             intent.putExtra("lessonId", lessonId);
             startActivity(intent);
+        }, () -> confirmPatrolSign(lesson));
+        scanDialog = created;
+        created.setOnDismiss(() -> {
+            if (scanDialog == created) scanDialog = null;
         });
     }
 
@@ -898,132 +864,10 @@ public final class HomeActivity extends AppCompatActivity {
             pendingScanSite = null;
             if (lesson != null && activeSite != null) {
                 openScanDialog(lesson, activeSite);
-                waitCloudCheckin(lesson, MODE_LESSON);
             }
         } else {
             toast("需要相机权限才能扫码");
         }
-    }
-
-    /** 非扫码用户：后台轮询云端代签结果，成功即入课。 */
-    private void waitCloudCheckin(RainClassroom.Lesson lesson, int mode) {
-        YktLogin.Session session = YktLogin.load(this);
-        if (session == null) return;
-        String key = lesson.id();
-        if (!cloudPolling.add(key)) return;
-        long started = System.currentTimeMillis();
-        new Thread(() -> {
-            try {
-                for (int i = 0; i < 30; i++) {
-                    Thread.sleep(2000);
-                    Cloud.Checkin checkin = Cloud.lastCheckin(getApplicationContext(),
-                            session.userId());
-                    // 只认本次等待之后产生的签到，避免把上一节课的结果当成这节
-                    if (checkin != null && checkin.ok() && checkin.at() >= started - 120_000L) {
-                        runOnUiThread(() -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            if (scanDialog != null && scanDialog.isShowing()) {
-                                // 扫码弹窗自己会收尾并进入课堂，避免提前关闭打断多轮补签
-                                return;
-                            }
-                            if (scanDialog != null) {
-                                scanDialog.dismiss();
-                                scanDialog = null;
-                            }
-                            toast("已签到");
-                            if (mode == MODE_LESSON) enterLesson(lesson, mode);
-                        });
-                        return;
-                    }
-                }
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            } catch (IOException ignored) {
-                // 网络恢复后由下一次扫码或手动重试处理
-            } finally {
-                cloudPolling.remove(key);
-            }
-        }, "cloud-poll").start();
-    }
-
-    private void showPrivacy() {
-        YktLogin.Session session = YktLogin.load(this);
-        if (session == null) {
-            toast("请先登录雨课堂");
-            return;
-        }
-        showConsentDialog(session, null);
-    }
-
-    /** 首次登录或首次切换到此账号时弹出；也可从设置里再次打开。 */
-    private void showConsentDialog(YktLogin.Session session, Runnable after) {
-        boolean agreed = Cloud.consentAgreed(this, session.userId());
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("云端共享说明")
-                .setMessage("开启共享后：\n\n"
-                        + "• 当前账号的雨课堂会话会被加密保存在自建服务；\n"
-                        + "• 同学扫到动态码时，云端会为同课堂成员自动签到；\n"
-                        + "• 共享会话可解锁 AI 辅助答题；\n"
-                        + "• 每次登录或切换账号都会自动同步最新会话；\n"
-                        + "• 可随时在设置里撤回，撤回后只保留本地功能。\n\n"
-                        + "不同意也可以继续使用本机签到、课件和 PDF 导出。")
-                .setNegativeButton("仅本地", (dialog, which) -> {
-                    Cloud.setConsent(this, session.userId(), false);
-                    refreshSettings();
-                    toast("已选择仅本地模式");
-                    if (after != null) after.run();
-                })
-                .setPositiveButton(agreed ? "保持共享" : "同意共享", (dialog, which) -> {
-                    Cloud.setConsent(this, session.userId(), true);
-                    syncSessionSilently(session);
-                    if (after != null) after.run();
-                })
-                .show();
-    }
-
-    private void syncSessionSilently(YktLogin.Session session) {
-        io.execute(() -> {
-            try {
-                Cloud.syncSession(getApplicationContext(), session, List.of());
-                runOnUiThread(() -> {
-                    toast("云端会话已同步");
-                    refreshSettings();
-                });
-            } catch (IOException e) {
-                String message = e.getMessage() == null ? "云端同步失败" : e.getMessage();
-                runOnUiThread(() -> toast(message));
-            }
-        });
-    }
-
-    private void revokeSharing() {
-        YktLogin.Session session = YktLogin.load(this);
-        if (session == null) {
-            toast("请先登录雨课堂");
-            return;
-        }
-        if (!Cloud.consentAgreed(this, session.userId())) {
-            toast("当前未开启共享");
-            return;
-        }
-        new MaterialAlertDialogBuilder(this).setTitle("撤回共享")
-                .setMessage("撤回后本机只保留本地功能，服务器上的加密会话、课堂池和 AI 权限会一并删除。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("撤回", (dialog, which) -> {
-                    String uid = session.userId();
-                    io.execute(() -> {
-                        try {
-                            Cloud.revokeServer(getApplicationContext(), uid);
-                        } catch (IOException ignored) {
-                            // 离线时至少清掉本机令牌
-                        }
-                        runOnUiThread(() -> {
-                            Cloud.revoke(this, uid);
-                            refreshSettings();
-                            toast("已撤回共享");
-                        });
-                    });
-                }).show();
     }
 
     private void chooseSite() {
@@ -1056,10 +900,6 @@ public final class HomeActivity extends AppCompatActivity {
         Intent intent = new Intent(this, MainActivity.class);
         intent.putExtra("url", url);
         startActivity(intent);
-    }
-
-    private void openRepo() {
-        openUrl("https://github.com/ZYTEric/hyacinthus");
     }
 
     private void clearCache() {

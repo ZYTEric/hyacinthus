@@ -7,8 +7,6 @@ def keystore = new Properties()
 if (keystoreFile.exists()) {
     keystoreFile.withInputStream { keystore.load(it) }
 }
-def cloudDomain = keystore.getProperty('cloudDomain', '')
-def cloudFallback = keystore.getProperty('cloudFallback', '')
 
 android {
     namespace 'io.github.rainstudent'
@@ -18,28 +16,15 @@ android {
         applicationId 'com.hyacinthus.rainclassroom'
         minSdk 31
         targetSdk 35
-        versionCode 5
-        versionName '1.1.2'
+        versionCode 6
+        versionName '1.1.3-preview'
+        buildConfigField 'String', 'CLOUD_DOMAIN', '""'
+        buildConfigField 'String', 'CLOUD_FALLBACK', '""'
+        buildConfigField 'boolean', 'CLOUD_BUILTIN', 'false'
+        buildConfigField 'boolean', 'STANDALONE', 'true'
     }
     buildFeatures {
         buildConfig true
-    }
-    flavorDimensions 'dist'
-    productFlavors {
-        // 私密分发：内置自建服务地址，签名与公开版一致
-        full {
-            dimension 'dist'
-            buildConfigField 'String', 'CLOUD_DOMAIN', '"' + cloudDomain + '"'
-            buildConfigField 'String', 'CLOUD_FALLBACK', '"' + cloudFallback + '"'
-            buildConfigField 'boolean', 'CLOUD_BUILTIN', 'true'
-        }
-        // GitHub 开源版：不含任何服务地址，用户自行填写自建服务
-        oss {
-            dimension 'dist'
-            buildConfigField 'String', 'CLOUD_DOMAIN', '""'
-            buildConfigField 'String', 'CLOUD_FALLBACK', '""'
-            buildConfigField 'boolean', 'CLOUD_BUILTIN', 'false'
-        }
     }
     signingConfigs {
         release {

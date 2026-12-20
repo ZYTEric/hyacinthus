@@ -48,41 +48,6 @@ struct SettingsView: View {
                         }
                     }
 
-                    SectionTitle(text: "云端共享")
-                    Card {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(cloudStatus)
-                                .font(.system(size: 15, weight: .medium))
-                            Text("共享后，当前账号的雨课堂会话会加密保存在自建服务；"
-                                 + "同学扫到动态码时，云端会为同课堂成员自动签到，同时解锁 AI 辅助。"
-                                 + "可随时撤回，撤回后只保留本地功能。")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                            HStack(spacing: 10) {
-                                Button("隐私说明") { showConsent = true }
-                                    .buttonStyle(FilledButtonStyle())
-                                    .disabled(app.active == nil)
-                                Button("撤回共享") { revokeCloud() }
-                                    .buttonStyle(TonalButtonStyle())
-                                    .disabled(app.active == nil)
-                            }
-                        }
-                    }
-
-                    SectionTitle(text: "AI 辅助")
-                    Card {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Toggle("自动答题", isOn: $aiAuto)
-                                .disabled(!cloudReady)
-                                .onChange(of: aiAuto) { _, value in setAiAuto(value) }
-                            Text("开启后，云端会在你未打开风信子时用本账号自动作答。"
-                                 + "需要云端 AI 权限（用动态码扫码入课后自动获得）。"
-                                 + "可能答错、提交过快或触发风控，请自行评估风险。")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Theme.onSurfaceVariant)
-                        }
-                    }
-
                     SectionTitle(text: "存储")
                     Card {
                         VStack(alignment: .leading, spacing: 8) {
@@ -114,10 +79,10 @@ struct SettingsView: View {
                     SectionTitle(text: "关于")
                     Card {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("风信子 1.1.2（5）")
+                            Text("风信子 1.1.3-preview（6）")
                                 .font(.system(size: 14, weight: .medium))
-                            Text("GitHub 开源：ZYTEric/hyacinthus（AGPL-3.0）\n"
-                                 + "公开版不含自建服务、私密密钥与答题密钥。")
+                            Text("单机版（AGPL-3.0）\n"
+                                 + "所有数据与签到均在本机完成，不连接任何第三方服务。")
                                 .font(.system(size: 12))
                                 .foregroundStyle(Theme.onSurfaceVariant)
                             Text("第三方组件：Apple 系统框架（AVFoundation 等）。\n"
@@ -125,9 +90,6 @@ struct SettingsView: View {
                                  + "雨课堂为学堂在线旗下产品，本项目与其无隶属关系。")
                                 .font(.system(size: 12))
                                 .foregroundStyle(Theme.onSurfaceVariant)
-                            Link("打开开源项目",
-                                 destination: URL(string: "https://github.com/ZYTEric/hyacinthus")!)
-                                .font(.system(size: 14, weight: .medium))
                         }
                     }
                 }
@@ -153,32 +115,6 @@ struct SettingsView: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
-            }
-            .alert("云端共享说明", isPresented: $showConsent) {
-                Button("同意共享") { agreeCloud() }
-                Button("仅本地", role: .cancel) { declineCloud() }
-            } message: {
-                Text("开启共享后：\n\n"
-                     + "• 当前账号的雨课堂会话会被加密保存在自建服务；\n"
-                     + "• 同学扫到动态码时，云端会为同课堂成员自动签到；\n"
-                     + "• 共享会话可解锁 AI 辅助答题；\n"
-                     + "• 每次登录或切换账号都会自动同步最新会话；\n"
-                     + "• 可随时撤回，撤回后只保留本地功能。\n\n"
-                     + "不同意也可以继续使用本机签到、课件和 PDF 导出。")
-            }
-            .onAppear { refreshAi() }
-            .onChange(of: app.activeUID) { _, _ in
-                refreshAi()
-                // 登录或切换账号后立刻补问一次云端共享：否则新账号永远不会进代签池。
-                if let account = app.active, !CloudClient.shared.consentDecided(account.uid) {
-                    showConsent = true
-                }
-            }
-            .task {
-                if let account = app.active,
-                   !CloudClient.shared.consentDecided(account.uid) {
-                    showConsent = true
-                }
             }
         }
     }

@@ -2,6 +2,7 @@ package io.github.rainstudent;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -9,6 +10,8 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -18,10 +21,11 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
-import android.widget.HorizontalScrollView;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -46,7 +50,6 @@ public final class MainActivity extends Activity {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private WebView web;
     private ProgressBar loading;
-    private Button pagesButton;
     private String site;
     private boolean busy;
 
@@ -73,23 +76,26 @@ public final class MainActivity extends Activity {
 
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 16), 0);
-        Button back = action(top, "返回", this::finish);
+        top.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 16), 0);
+        Button back = action(top, "返回", this::goBackOrFinish);
         back.setTextColor(ui.primary);
         TextView title = ui.title(this, "风信子 · 网页", 18);
-        title.setPadding(Ui.dp(this, 8), 0, 0, 0);
-        top.addView(title);
+        title.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 8), 0);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(top, new LinearLayout.LayoutParams(-1, Ui.dp(this, 48)));
 
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout bar = new LinearLayout(this);
-        scroll.addView(bar);
-        root.addView(scroll);
-        action(bar, "选取课件图片", this::selectWebImages);
-        pagesButton = action(bar, "", this::showPages);
-        updatePagesButton();
-        action(bar, "导入图片", this::pickImages);
+        LinearLayout banner = new LinearLayout(this);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(Ui.dp(this, 8), Ui.dp(this, 2), Ui.dp(this, 8), Ui.dp(this, 6));
+        int bannerTextSize = getResources().getConfiguration().screenWidthDp >= 600 ? 14 : 12;
+        bannerAction(banner, "查看或编辑URL", this::showUrlDialog, bannerTextSize);
+        bannerAction(banner, "在外部浏览器中打开", this::openInExternalBrowser, bannerTextSize);
+        bannerAction(banner, "导出为PDF", this::showPdfTools, bannerTextSize);
+        root.addView(banner, new LinearLayout.LayoutParams(-1, Ui.dp(this, 42)));
+
         loading = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         root.addView(loading, new LinearLayout.LayoutParams(-1, Ui.dp(this, 3)));
 
@@ -124,7 +130,7 @@ public final class MainActivity extends Activity {
             String address = hit.getExtra();
             if (address == null || !SlidePdf.rainHost(Uri.parse(address))) return false;
             new AlertDialog.Builder(this).setTitle("课件图片")
-                    .setItems(new String[]{"加入 PDF 页队列", "预览图片"}, (dialog, which) -> {
+                    .setItems(new String[]{"加入 PDF 导出", "预览图片"}, (dialog, which) -> {
                         Uri uri = Uri.parse(address);
                         if (which == 0) addPage(uri);
                         else preview(uri);
@@ -150,7 +156,7 @@ public final class MainActivity extends Activity {
         if (busy) return;
         String page = web.getUrl();
         if (page == null || !SlidePdf.rainHost(Uri.parse(page))) {
-            notice("请先打开雨课堂课件");
+            notice("当前不是雨课堂页面，请先打开课件");
             return;
         }
         web.evaluateJavascript("""
@@ -215,8 +221,7 @@ public final class MainActivity extends Activity {
             if (pages.size() == MAX_PAGES) break;
             if (!pages.contains(image)) pages.add(image);
         }
-        updatePagesButton();
-        notice("已加入 " + (pages.size() - before) + " 张 · 每份最多 " + MAX_PAGES + " 页");
+        notice("已加入 " + (pages.size() - before) + " 张，点击顶部“导出为PDF”生成文件");
     }
 
     private void pickImages() {
@@ -232,20 +237,193 @@ public final class MainActivity extends Activity {
             notice("每份 PDF 最多 " + MAX_PAGES + " 页");
         } else {
             pages.add(uri);
-            updatePagesButton();
-            notice("已加入第 " + pages.size() + " 页");
+            notice("已加入第 " + pages.size() + " 页，点击顶部“导出为PDF”生成文件");
         }
     }
 
-    private void updatePagesButton() {
-        pagesButton.setText("PDF · " + pages.size());
+    private void goBackOrFinish() {
+        if (web != null && web.canGoBack()) web.goBack();
+        else finish();
+    }
+
+    private void showUrlDialog() {
+        String current = web == null ? null : web.getUrl();
+        if (current == null || current.trim().isEmpty()) {
+            current = getIntent().getStringExtra("url");
+        }
+        if (current == null) current = "";
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setText(current);
+        input.setSelectAllOnFocus(false);
+        input.setSelection(current.length());
+        int pad = Ui.dp(this, 20);
+        android.widget.FrameLayout holder = new android.widget.FrameLayout(this);
+        holder.setPadding(pad, Ui.dp(this, 8), pad, 0);
+        holder.addView(input, new android.widget.FrameLayout.LayoutParams(-1, -2));
+        new AlertDialog.Builder(this)
+                .setTitle("查看或编辑 URL")
+                .setView(holder)
+                .setPositiveButton("打开", (dialog, which) -> {
+                    String url = input.getText().toString().trim();
+                    if (url.isEmpty()) {
+                        notice("请输入网址");
+                        return;
+                    }
+                    if (!url.contains("://")) url = "https://" + url;
+                    web.loadUrl(url);
+                })
+                .setNeutralButton("复制", (dialog, which) -> {
+                    android.content.ClipboardManager clipboard =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (clipboard != null) {
+                        clipboard.setPrimaryClip(ClipData.newPlainText("url",
+                                input.getText().toString().trim()));
+                        notice("已复制 URL");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void openInExternalBrowser() {
+        String url = web == null ? null : web.getUrl();
+        if (url == null || url.trim().isEmpty()) {
+            url = getIntent().getStringExtra("url");
+        }
+        if (url == null || url.trim().isEmpty()) {
+            notice("当前没有可打开的网页");
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException | IllegalArgumentException e) {
+            notice("没有可用的外部浏览器");
+        }
+    }
+
+    private Button bannerAction(LinearLayout parent, String label, Runnable command,
+                                int textSizeSp) {
+        Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        button.setAllCaps(false);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(0, 0, 0, 0);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp);
+        button.setTextColor(Ui.of(this).primary);
+        button.setText(label);
+        button.setOnClickListener(view -> command.run());
+        parent.addView(button, new LinearLayout.LayoutParams(0, -1, 1));
+        return button;
+    }
+
+    /** 一个入口讲清楚 PDF 导出能做什么：批量选网页图片、相册导入、查看队列、导出。 */
+    private void showPdfTools() {
+        if (busy) return;
+        Ui ui = Ui.of(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        int pad = Ui.dp(this, 22);
+        panel.setPadding(pad, Ui.dp(this, 4), pad, 0);
+        TextView intro = ui.body(this, pages.isEmpty()
+                ? "可从当前网页批量选图、从相册导入，或长按网页图片加入，整理好后一键导出 PDF。"
+                : "已选 " + pages.size() + " 页，可继续添加图片或直接导出。",
+                ui.onSurfaceVariant, 14);
+        panel.addView(intro);
+
+        ScrollView scroller = new ScrollView(this);
+        scroller.setFillViewport(true);
+        scroller.addView(panel);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("导出 PDF")
+                .setView(scroller)
+                .setNegativeButton("关闭", null)
+                .create();
+
+        Runnable pickWebAction = () -> {
+            dialog.dismiss();
+            selectWebImages();
+        };
+        Button pickWeb = pages.isEmpty()
+                ? ui.filled(this, "选取当前网页图片", pickWebAction)
+                : ui.tonal(this, "选取当前网页图片", pickWebAction);
+
+        Button importBtn = ui.tonal(this, "从相册导入图片", () -> {
+            dialog.dismiss();
+            pickImages();
+        });
+
+        Button queueBtn = ui.text(this, pages.isEmpty()
+                ? "查看页队列（暂无图片）" : "查看页队列（" + pages.size() + " 页）", () -> {
+            dialog.dismiss();
+            showPages();
+        });
+        queueBtn.setEnabled(!pages.isEmpty());
+
+        Runnable exportAction = () -> {
+            dialog.dismiss();
+            createPdfDocument();
+        };
+        String exportLabel = pages.isEmpty() ? "导出 PDF" : "导出 PDF（" + pages.size() + " 页）";
+        Button exportBtn = pages.isEmpty()
+                ? ui.tonal(this, exportLabel, exportAction)
+                : ui.filled(this, exportLabel, exportAction);
+        exportBtn.setEnabled(!pages.isEmpty());
+
+        // 横屏手机高度很矮，四项竖排会被裁掉，改为两行两列；竖屏仍用清晰的大按钮。
+        boolean compact = getResources().getConfiguration().screenHeightDp < 480;
+        if (compact) {
+            panel.addView(toolPair(pickWeb, importBtn), toolRow(Ui.dp(this, 12)));
+            LinearLayout.LayoutParams secondRow = toolRow(Ui.dp(this, 8));
+            secondRow.bottomMargin = Ui.dp(this, 4);
+            panel.addView(toolPair(queueBtn, exportBtn), secondRow);
+        } else {
+            panel.addView(pickWeb, toolRow(Ui.dp(this, 14)));
+            panel.addView(importBtn, toolRow(Ui.dp(this, 8)));
+            LinearLayout.LayoutParams queueRow = toolRow(Ui.dp(this, 4));
+            panel.addView(queueBtn, queueRow);
+            LinearLayout.LayoutParams exportRow = toolRow(Ui.dp(this, 4));
+            exportRow.bottomMargin = Ui.dp(this, 4);
+            panel.addView(exportBtn, exportRow);
+        }
+        dialog.show();
+    }
+
+    private LinearLayout toolPair(View left, View right) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(left, new LinearLayout.LayoutParams(0, -2, 1));
+        android.view.View gap = new android.view.View(this);
+        row.addView(gap, new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
+        row.addView(right, new LinearLayout.LayoutParams(0, -2, 1));
+        return row;
+    }
+
+    private LinearLayout.LayoutParams toolRow(int topMargin) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = topMargin;
+        return params;
+    }
+
+    private void createPdfDocument() {
+        if (busy) return;
+        if (pages.isEmpty()) {
+            notice("请先添加图片");
+            return;
+        }
+        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/pdf")
+                .putExtra(Intent.EXTRA_TITLE, "课堂课件.pdf"), EXPORT);
     }
 
     private void showPages() {
         if (busy) return;
         if (pages.isEmpty()) {
-            new AlertDialog.Builder(this).setTitle("图片转 PDF")
-                    .setMessage("长按课件网页上的图片加入页队列，也可导入手机里的图片。每张图片生成一页 PDF。")
+            new AlertDialog.Builder(this).setTitle("页队列为空")
+                    .setMessage("点击顶部“导出为PDF”可以批量选取当前网页图片或从相册导入；"
+                            + "也可以长按网页中的单张图片加入。")
                     .setPositiveButton("导入图片", (dialog, which) -> pickImages())
                     .setNegativeButton("关闭", null).show();
             return;
@@ -256,9 +434,7 @@ public final class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this).setTitle("PDF 页队列")
                 .setItems(labels, (dialog, index) -> editPage(index))
-                .setPositiveButton("导出 PDF", (dialog, which) -> startActivityForResult(
-                        new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                                .setType("application/pdf").putExtra(Intent.EXTRA_TITLE, "课堂课件.pdf"), EXPORT))
+                .setPositiveButton("导出 PDF", (dialog, which) -> createPdfDocument())
                 .setNegativeButton("关闭", null).show();
     }
 
@@ -272,7 +448,6 @@ public final class MainActivity extends Activity {
                     if (which == 1 && index > 0) java.util.Collections.swap(pages, index, index - 1);
                     if (which == 2 && index + 1 < pages.size()) java.util.Collections.swap(pages, index, index + 1);
                     if (which == 3) pages.remove(index);
-                    updatePagesButton();
                     showPages();
                 }).show();
     }

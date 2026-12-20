@@ -2,6 +2,7 @@ import Foundation
 
 struct CloudCheckin {
     var ok: Bool
+    var ignored: Bool = false
     var lessonId: String
     var classroomId: String
     var at: Int64
@@ -13,6 +14,17 @@ struct CloudJob {
     var verified: Int
     var ok: Int
     var skipped: Int
+}
+
+/// 30 秒扫码中继窗口：一个人扫码后保持 30 秒，每次二维码刷新都用新码补签。
+struct CloudScanWindow {
+    var sessionId: String = ""
+    var status: String = ""
+    var total: Int = 0
+    var ok: Int = 0
+    var remaining: Int = 0
+    var expiresInMs: Int = 0
+    var running: Bool = false
 }
 
 /// 云端 AI 的答题建议：选择题用 choice + alternatives，填空题用 text。
@@ -225,10 +237,60 @@ final class CloudClient {
                         skipped: row.int("skipped", 0))
     }
 
+    // MARK: - 扫码中继窗口（30 秒）
+
+    /// 第一次扫码：开窗并把首张二维码交给云端代签。
+    func startScanWindow(uid: String, classroomId: String, poolId: String,
+                         qrContent: String) async throws
+        -> (jobId: String, window: CloudScanWindow) {
+        var body: [String: Any] = ["classroomId": classroomId, "qrContent": qrContent]
+        if !poolId.trimmingCharacters(in: .whitespaces).isEmpty { body["poolId"] = poolId }
+        let root = try await request("/api/scan-session", method: "POST", token: token(uid),
+                                     body: body, timeout: 30)
+        return (root.string("jobId"), try scanWindow(root, fallbackId: ""))
+    }
+
+    /// 后续扫码：同一窗口内用新二维码继续给未签到的账号补签。
+    func pushScanWindow(uid: String, sessionId: String, qrContent: String) async throws
+        -> (jobId: String, window: CloudScanWindow) {
+        let root = try await request("/api/scan-session/\(sessionId)/qr", method: "POST",
+                                     token: token(uid), body: ["qrContent": qrContent], timeout: 30)
+        return (root.string("jobId"), try scanWindow(root, fallbackId: sessionId))
+    }
+
+    func scanWindow(uid: String, sessionId: String) async throws -> CloudScanWindow {
+        let root = try await request("/api/scan-session/\(sessionId)", token: token(uid))
+        return try scanWindow(root, fallbackId: sessionId)
+    }
+
+    private func scanWindow(_ root: [String: Any], fallbackId: String) throws -> CloudScanWindow {
+        guard let row = root["session"] as? [String: Any] else {
+            throw CloudError.message("服务端没有返回扫码窗口")
+        }
+        var window = CloudScanWindow()
+        let id = row.string("id")
+        window.sessionId = id.isEmpty ? fallbackId : id
+        window.status = row.string("status")
+        window.total = row.int("total", 0)
+        window.ok = row.int("ok", 0)
+        window.remaining = row.int("remaining", 0)
+        window.expiresInMs = row.int("expiresInMs", 0)
+        window.running = row["running"] as? Bool ?? false
+        return window
+    }
+
+    /// 主动关闭扫码窗口，不再继续为签不上的账号消耗二维码轮次。
+    func closeScanWindow(uid: String, sessionId: String) async {
+        guard !sessionId.isEmpty else { return }
+        _ = try? await request("/api/scan-session/\(sessionId)/close", method: "POST",
+                               token: token(uid), body: [:], timeout: 10)
+    }
+
     func lastCheckin(uid: String) async throws -> CloudCheckin? {
         let root = try await request("/api/me/checkin", token: token(uid))
         guard let row = root["checkin"] as? [String: Any] else { return nil }
         return CloudCheckin(ok: row["ok"] as? Bool ?? false,
+                            ignored: row["ignored"] as? Bool ?? false,
                             lessonId: row.string("lessonId"),
                             classroomId: row.string("classroomId"),
                             at: (row["at"] as? NSNumber)?.int64Value ?? 0)

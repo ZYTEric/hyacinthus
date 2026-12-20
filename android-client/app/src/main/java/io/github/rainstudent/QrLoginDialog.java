@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.view.Gravity;
+import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -38,11 +39,26 @@ final class QrLoginDialog {
         layout.setPadding(Ui.dp(activity, 12), Ui.dp(activity, 12), Ui.dp(activity, 12), 0);
         layout.addView(image);
         layout.addView(status);
+        Button byPassword = ui.text(activity, "密码登录", () -> {});
+        Button bySms = ui.text(activity, "验证码登录", () -> {});
+        LinearLayout alternatives = new LinearLayout(activity);
+        alternatives.setGravity(Gravity.CENTER);
+        alternatives.addView(byPassword);
+        alternatives.addView(bySms);
+        layout.addView(alternatives);
 
         AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle("扫码登录雨课堂").setView(layout)
                 .setNegativeButton("取消", null).create();
         dialog.setOnDismissListener(ignored -> cancelled.set(true));
+        byPassword.setOnClickListener(view -> {
+            dialog.dismiss();
+            PasswordLoginDialog.show(activity, site, session -> callback.onSuccess(session));
+        });
+        bySms.setOnClickListener(view -> {
+            dialog.dismiss();
+            SmsLoginDialog.show(activity, site, session -> callback.onSuccess(session));
+        });
         dialog.show();
 
         new Thread(() -> {

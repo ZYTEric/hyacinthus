@@ -109,9 +109,42 @@ final class RainClassroom {
 
     private static void checkIn(String site, String lessonId, String uid, String cookie,
                                 LessonSession.Entry entry) throws IOException, JSONException {
+        checkInSource(site, lessonId, uid, cookie, entry, 21);
+    }
+
+    /** 巡课入口签到：source=91/92 不校验 ticket，可直接写入名单（教师端显示为「巡课」）。 */
+    static LessonSession.Entry checkInByPatrol(Context context, String site, String lessonId)
+            throws IOException {
+        if (!lessonId.matches("[0-9]{1,24}")) throw new IOException("课堂编号无效");
+        YktLogin.Session session = YktLogin.load(context);
+        if (session == null) throw new IOException("请先登录雨课堂");
+        IOException last = null;
+        for (int source : new int[]{91, 92}) {
+            LessonSession.Entry entry = new LessonSession.Entry(lessonId, "", "");
+            try {
+                checkInSource(site, lessonId, session.userId(), session.cookie(), entry, source);
+                try {
+                    loadLessonInfo(site, session.cookie(), session.userId(), entry);
+                } catch (IOException | JSONException ignored) {
+                    // 课件稍后由课堂页再拉，签到结果不受影响
+                }
+                LessonSession.put(entry);
+                return entry;
+            } catch (IOException e) {
+                last = e;
+            } catch (JSONException e) {
+                throw new IOException("签到结果无法解析", e);
+            }
+        }
+        throw last != null ? last : new IOException("巡课签到失败");
+    }
+
+    private static void checkInSource(String site, String lessonId, String uid, String cookie,
+                                      LessonSession.Entry entry, int source)
+            throws IOException, JSONException {
         JSONObject payload = new JSONObject()
                 .put("lessonId", lessonId)
-                .put("source", 21)
+                .put("source", source)
                 .put("joinIfNotIn", true);
         Response response = request(site, "/api/v3/lesson/checkin", payload, uid, cookie, entry);
         JSONObject result = new JSONObject(response.body());

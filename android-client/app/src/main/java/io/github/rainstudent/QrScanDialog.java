@@ -3,6 +3,7 @@ package io.github.rainstudent;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -56,15 +57,19 @@ final class QrScanDialog {
     }
 
     private static final String QR_PATH = "/api/v3/lesson/check-in/dynamic-qr-code";
-    private static final int MAX_QR_ROUNDS = 5;
 
     private final Activity activity;
     private final String site;
     private final String classroomId;
+    /** 稳定的课程/课堂 ID（lesson.classroomId），用于云端签到池匹配。 */
+    private final String poolId;
     private final OnDone onDone;
+    private final Runnable onPatrol;
     private final Dialog dialog;
+    private Runnable onDismiss;
     private final PreviewView previewView;
     private final TextView status;
+    /** 扫码框底部右侧的“取消”，窗口结束后会变成“进入课堂”。 */
     private final TextView close;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService cameraExecutor = Executors.newSingleThreadExecutor();
@@ -75,13 +80,18 @@ final class QrScanDialog {
     private ProcessCameraProvider provider;
     private Camera camera;
     private volatile boolean busy;
+    private volatile boolean scanned;
     private volatile long lastDecode;
     private volatile String lessonId;
     private volatile String lastQr = "";
-    private int qrRounds;
 
-    static QrScanDialog show(Activity activity, String site, String classroomId, OnDone onDone) {
-        return new QrScanDialog(activity, site, classroomId, onDone);
+    static QrScanDialog show(Activity activity, String site, String classroomId, String poolId,
+                             OnDone onDone, Runnable onPatrol) {
+        return new QrScanDialog(activity, site, classroomId, poolId, onDone, onPatrol);
+    }
+
+    void setOnDismiss(Runnable listener) {
+        this.onDismiss = listener;
     }
 
     boolean isShowing() {
@@ -92,11 +102,14 @@ final class QrScanDialog {
         if (dialog.isShowing()) dialog.dismiss();
     }
 
-    private QrScanDialog(Activity activity, String site, String classroomId, OnDone onDone) {
+    private QrScanDialog(Activity activity, String site, String classroomId, String poolId,
+                         OnDone onDone, Runnable onPatrol) {
         this.activity = activity;
         this.site = site;
         this.classroomId = classroomId;
+        this.poolId = poolId == null ? "" : poolId;
         this.onDone = onDone;
+        this.onPatrol = onPatrol;
         this.session = YktLogin.load(activity);
         this.dialog = new Dialog(activity);
         Ui ui = Ui.of(activity);
@@ -130,12 +143,20 @@ final class QrScanDialog {
         previewBg.setColor(0xff111111);
         previewBg.setCornerRadius(dp(20));
         previewView.setBackground(previewBg);
-        card.addView(previewView, new LinearLayout.LayoutParams(-1, dp(420)));
+        card.addView(previewView, new LinearLayout.LayoutParams(-1, previewHeight()));
 
-        close = ui.text(activity, "关闭", this::close);
-        close.setGravity(Gravity.END);
-        close.setPadding(0, dp(10), 0, 0);
-        card.addView(close, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout footer = new LinearLayout(activity);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(0, dp(6), 0, 0);
+        footer.addView(ui.tonal(activity, "使用巡课签到", this::patrol),
+                new LinearLayout.LayoutParams(-2, -2));
+        footer.addView(new android.view.View(activity),
+                new LinearLayout.LayoutParams(0, 1, 1));
+        close = ui.text(activity, "取消", this::close);
+        close.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+        footer.addView(close, new LinearLayout.LayoutParams(-2, -2));
+        card.addView(footer, new LinearLayout.LayoutParams(-1, -2));
 
         attachGestures();
 
@@ -148,7 +169,10 @@ final class QrScanDialog {
                     WindowManager.LayoutParams.MATCH_PARENT);
         }
         dialog.setCanceledOnTouchOutside(false);
-        dialog.setOnDismissListener(view -> release());
+        dialog.setOnDismissListener(view -> {
+            release();
+            if (onDismiss != null) onDismiss.run();
+        });
         dialog.show();
 
         if (session == null) {
@@ -156,6 +180,30 @@ final class QrScanDialog {
         } else {
             startCamera();
         }
+    }
+
+    /** 横竖屏切换时不重建 Activity，保持相机与云端上传任务连续；同时让预览高度适配横屏。 */
+    void onConfigurationChanged() {
+        if (!dialog.isShowing()) return;
+        android.view.ViewGroup.LayoutParams params = previewView.getLayoutParams();
+        if (params != null) {
+            params.height = previewHeight();
+            previewView.setLayoutParams(params);
+        }
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+        }
+    }
+
+    private int previewHeight() {
+        Configuration config = activity.getResources().getConfiguration();
+        if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            int screenHeight = activity.getResources().getDisplayMetrics().heightPixels;
+            return Math.max(dp(120), Math.min(dp(420), screenHeight - dp(250)));
+        }
+        return dp(420);
     }
 
     private void attachGestures() {
@@ -275,112 +323,30 @@ final class QrScanDialog {
     private void onQr(String value) {
         if (!value.contains(QR_PATH) || busy || value.equals(lastQr)) return;
         lastQr = value;
+        scanned = true;
         busy = true;
         setStatus("签到中…");
-        long scanAt = System.currentTimeMillis();
         String qr = value;
         worker.execute(() -> {
-            String jobId = null;
-            for (int attempt = 0; attempt < 2 && jobId == null; attempt++) {
-                try {
-                    jobId = Cloud.postQr(activity.getApplicationContext(), session.userId(),
-                            classroomId, qr);
-                } catch (Exception e) {
-                    Log.d("QrScan", "cloud post failed(" + attempt + "): " + e.getMessage());
-                }
-            }
-            Cloud.Job job = null;
-            // 本机账号没进云端代签池时，服务端任务里不会有它，必须自己直接签；
-            // 必须在轮询前立刻签，否则会拖过二维码 8 秒有效期。
-            // 云端仍会按课堂池给其他账号代签，保证「一人扫码，全课堂受益」。
-            if (jobId != null && !Cloud.registered(activity.getApplicationContext(), session.userId())) {
-                try {
-                    LessonSession.Entry local = RainClassroom.joinByDynamicQr(
-                            activity.getApplicationContext(), site, qr);
-                    if (local != null) lessonId = local.lessonId;
-                } catch (Exception e) {
-                    Log.d("QrScan", "local join failed: " + e.getMessage());
-                }
-            }
-            if (jobId != null) {
-                for (int i = 0; i < 15; i++) {
-                    try {
-                        Thread.sleep(600);
-                        job = Cloud.job(activity.getApplicationContext(), session.userId(), jobId);
-                        if (!"running".equals(job.status())) break;
-                    } catch (Exception e) {
-                        break;
-                    }
-                }
-            }
-            Cloud.Checkin mine = null;
+            // 单机版没有云端共享：扫到动态码后直接用本机账号完成 ticket 校验与签到。
+            LessonSession.Entry local = null;
             try {
-                mine = Cloud.lastCheckin(activity.getApplicationContext(), session.userId());
-            } catch (Exception ignored) {
-                // 云端状态未知
+                local = RainClassroom.joinByDynamicQr(
+                        activity.getApplicationContext(), site, qr);
+            } catch (Exception e) {
+                Log.d("QrScan", "local join failed: " + e.getMessage());
             }
-            boolean selfOk = mine != null && mine.ok() && mine.at() >= scanAt - 120_000L;
-            if (selfOk && mine.lessonId() != null && !mine.lessonId().trim().isEmpty()) {
-                lessonId = mine.lessonId();
-            }
-
-            int total = job == null ? 0 : job.total();
-            int ok = job == null ? 0 : job.ok();
-            boolean allDone = job != null && (total == 0 || ok >= total);
-            if (allDone) {
-                String doneId = lessonId == null ? "" : lessonId;
-                main.post(() -> {
-                    if (!dialog.isShowing()) return;
-                    status.setText(total > 0 ? "扫码完成 · 云端 " + ok + "/" + total : "扫码完成");
-                    dismissThenDone(doneId);
-                });
-                return;
-            }
-
-            if (jobId == null || job == null) {
-                // 已经本机签过（未注册账号的即时补签）：直接完成，不再重复入课。
-                if (lessonId != null) {
-                    String doneId = lessonId;
-                    main.post(() -> {
-                        if (!dialog.isShowing()) return;
-                        status.setText("扫码完成");
-                        dismissThenDone(doneId);
-                    });
-                    return;
-                }
-                // 云端不可用或任务查询失败：本机兜底签到
-                LessonSession.Entry local = null;
-                try {
-                    local = RainClassroom.joinByDynamicQr(activity.getApplicationContext(), site, qr);
-                } catch (Exception e) {
-                    Log.d("QrScan", "local join failed: " + e.getMessage());
-                }
-                if (local != null) {
-                    lessonId = local.lessonId;
-                    String doneId = local.lessonId;
-                    main.post(() -> {
-                        if (!dialog.isShowing()) return;
-                        status.setText("扫码完成");
-                        dismissThenDone(doneId);
-                    });
-                    return;
-                }
-            }
-
-            // 本轮仍有账号未签到：继续扫码，等老师二维码轮换后用新码补签剩余账号。
-            qrRounds++;
-            boolean canRetry = qrRounds < MAX_QR_ROUNDS;
+            final LessonSession.Entry entry = local;
             main.post(() -> {
                 if (!dialog.isShowing()) return;
-                busy = false;
-                if (total > 0) {
-                    status.setText(canRetry
-                            ? "云端 " + ok + "/" + total + "，请继续对准屏幕等待新二维码…"
-                            : "云端 " + ok + "/" + total + "，可直接进入课堂");
+                if (entry != null) {
+                    lessonId = entry.lessonId;
+                    status.setText("扫码完成");
+                    dismissThenDone(entry.lessonId);
                 } else {
-                    status.setText(canRetry ? "二维码已过期，等待下一张…" : "二维码已过期，可关闭后重试");
+                    busy = false;
+                    status.setText("签到失败，请对准屏幕重试");
                 }
-                if (!canRetry) close.setText("进入课堂");
             });
         });
     }
@@ -393,9 +359,11 @@ final class QrScanDialog {
     }
 
     private void close() {
-        String id = lessonId;
         dialog.dismiss();
-        if (id != null && !id.trim().isEmpty() && onDone != null) onDone.run(id);
+    }
+
+    private void patrol() {
+        if (onPatrol != null) onPatrol.run();
     }
 
     private void setStatus(String text) {

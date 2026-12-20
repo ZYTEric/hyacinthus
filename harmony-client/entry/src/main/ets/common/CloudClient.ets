@@ -32,6 +32,7 @@ interface CheckinEnvelope {
 
 interface CheckinRow {
   ok?: boolean;
+  ignored?: boolean;
   lessonId?: string;
   classroomId?: string;
   at?: number;
@@ -86,6 +87,34 @@ interface AiEnvelope {
 interface QrEnvelope {
   code: number;
   jobId?: string;
+}
+
+interface ScanWindowRow {
+  id?: string;
+  status?: string;
+  running?: boolean;
+  total?: number;
+  ok?: number;
+  remaining?: number;
+  expiresInMs?: number;
+}
+
+interface ScanEnvelope {
+  code: number;
+  msg?: string;
+  jobId?: string;
+  session?: ScanWindowRow;
+}
+
+/** 30 秒扫码中继窗口：一个人扫码后保持 30 秒，每次二维码刷新都用新码补签。 */
+export interface CloudScanWindow {
+  sessionId: string;
+  status: string;
+  running: boolean;
+  total: number;
+  ok: number;
+  remaining: number;
+  expiresInMs: number;
 }
 
 /** 构建时注入的云端地址（rawfile/cloud.json，不入库）。 */
@@ -299,6 +328,67 @@ export class CloudClient {
     return root.jobId;
   }
 
+  /** 第一次扫码：开窗并把首张二维码交给云端代签。 */
+  async startScanWindow(uid: string, classroomId: string, poolId: string,
+    qrContent: string): Promise<CloudScanWindow> {
+    const body: Record<string, Object> = {
+      'classroomId': classroomId,
+      'qrContent': qrContent
+    };
+    if (poolId.trim().length > 0) {
+      body['poolId'] = poolId.trim();
+    }
+    const root = await this.request('/api/scan-session', http.RequestMethod.POST,
+      await this.token(uid), body, 30000) as ScanEnvelope;
+    return this.windowFrom(root, '');
+  }
+
+  /** 主动关闭扫码窗口，不再继续为签不上的账号消耗二维码轮次。 */
+  async closeScanWindow(uid: string, sessionId: string): Promise<void> {
+    if (sessionId.length === 0) {
+      return;
+    }
+    const body: Record<string, Object> = {};
+    try {
+      await this.request('/api/scan-session/' + sessionId + '/close', http.RequestMethod.POST,
+        await this.token(uid), body, 10000);
+    } catch (error) {
+      // 已过期或网络失败都不影响本地收尾
+    }
+  }
+
+  /** 后续扫码：同一窗口内用新二维码继续给未签到的账号补签。 */
+  async pushScanWindow(uid: string, sessionId: string, qrContent: string): Promise<CloudScanWindow> {
+    const body: Record<string, Object> = { 'qrContent': qrContent };
+    const root = await this.request('/api/scan-session/' + sessionId + '/qr', http.RequestMethod.POST,
+      await this.token(uid), body, 30000) as ScanEnvelope;
+    return this.windowFrom(root, sessionId);
+  }
+
+  async scanWindow(uid: string, sessionId: string): Promise<CloudScanWindow> {
+    const root = await this.request('/api/scan-session/' + sessionId, http.RequestMethod.GET,
+      await this.token(uid)) as ScanEnvelope;
+    return this.windowFrom(root, sessionId);
+  }
+
+  private windowFrom(root: ScanEnvelope, fallbackId: string): CloudScanWindow {
+    const row = root.session;
+    if (row === undefined) {
+      throw new CloudError('服务端没有返回扫码窗口');
+    }
+    const id = row.id !== undefined ? row.id : '';
+    const result: CloudScanWindow = {
+      sessionId: id.length > 0 ? id : fallbackId,
+      status: row.status !== undefined ? row.status : '',
+      running: row.running === true,
+      total: row.total !== undefined ? row.total : 0,
+      ok: row.ok !== undefined ? row.ok : 0,
+      remaining: row.remaining !== undefined ? row.remaining : 0,
+      expiresInMs: row.expiresInMs !== undefined ? row.expiresInMs : 0
+    };
+    return result;
+  }
+
   async jobStatus(uid: string, jobId: string): Promise<CloudJob> {
     const root = await this.request('/api/jobs/' + jobId, http.RequestMethod.GET,
       await this.token(uid)) as JobEnvelope;
@@ -364,6 +454,7 @@ export class CloudClient {
     const row = root.checkin;
     const result: CloudCheckin = {
       ok: row.ok === true,
+      ignored: row.ignored === true,
       lessonId: row.lessonId !== undefined ? row.lessonId : '',
       classroomId: row.classroomId !== undefined ? row.classroomId : '',
       at: row.at !== undefined ? row.at : 0

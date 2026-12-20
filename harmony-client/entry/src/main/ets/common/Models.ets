@@ -216,6 +216,7 @@ export interface QrEnvelope {
 /** 云端代签结果。 */
 export interface CloudCheckin {
   ok: boolean;
+  ignored?: boolean;
   lessonId: string;
   classroomId: string;
   at: number;

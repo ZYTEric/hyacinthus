@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>安全验证</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #f5f5f7; }
+</style>
+<script src="https://turing.captcha.qcloud.com/TCaptcha.js"></script>
+</head>
+<body>
+<script>
+  (function () {
+    function post(payload) {
+      // 除了走 ArkWeb 的 JS 代理，也打到 console：代理失效时宿主仍能从日志兜底。
+      console.log('captcha result: ' + JSON.stringify(payload));
+      try { window.TCap.post(JSON.stringify(payload)); } catch (e) {
+        console.log('captcha bridge missing: ' + e);
+      }
+    }
+    console.log('captcha bridge: ' + typeof window.TCap
+      + ', sdk: ' + typeof TencentCaptcha);
+    if (typeof TencentCaptcha !== 'function') {
+      post({ error: 'sdk' });
+      return;
+    }
+    new TencentCaptcha('2091064951', function (res) {
+      if (res && res.ret === 0 && res.ticket) {
+        post({ ticket: res.ticket, randstr: res.randstr });
+      } else {
+        post({ error: String(res && res.ret) });
+      }
+    }, { needFeedBack: false }).show();
+  })();
+</script>
+</body>
+</html>

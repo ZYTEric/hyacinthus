@@ -2,6 +2,7 @@ package io.github.rainstudent;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -10,13 +11,17 @@ import android.graphics.Color;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.text.Html;
 import android.text.InputType;
 import android.util.Base64;
 import android.util.Log;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -36,12 +41,19 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.core.content.FileProvider;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -78,6 +90,21 @@ public final class LessonActivity extends Activity {
     private LinearLayout actionBar;
     private FrameLayout.LayoutParams barParams;
     private final List<View> actionItems = new ArrayList<>();
+    /** 是否跟随老师当前放映的课件与页码；手动翻页或按按钮可暂停。 */
+    private boolean followTeacher = true;
+    private Button followButton;
+    /** 暂停跟随后老师的最新位置，恢复跟随时一次性追上去。 */
+    private String pendingPresentationId = "";
+    private int pendingPage = -1;
+    private static final long BAR_IDLE_MS = 6000L;
+    private final Handler chromeHandler = new Handler(Looper.getMainLooper());
+    private boolean chromeReady;
+    /** 底栏与顶部状态是否显示；单击课件页可随时切换，长时间不操作也会自动隐藏。 */
+    private boolean chromeVisible = true;
+    private final Runnable barIdle = () -> {
+        if (!chromeReady || leaving || !chromeVisible) return;
+        hideChrome(true);
+    };
 
     /** Open problems in arrival order, plus their deadlines and UI cards. */
     private final Map<String, LessonSession.Problem> openProblems = new LinkedHashMap<>();
@@ -199,9 +226,17 @@ public final class LessonActivity extends Activity {
         pageLabel.setPadding(dp(8), 0, dp(8), 0);
 
         actionItems.clear();
-        actionItems.add(makeAction("上一页", () -> showPage(index - 1)));
+        actionItems.add(makeAction("上一页", () -> {
+            pauseFollowForManual();
+            showPage(index - 1);
+        }));
         actionItems.add(pageLabel);
-        actionItems.add(makeAction("下一页", () -> showPage(index + 1)));
+        actionItems.add(makeAction("下一页", () -> {
+            pauseFollowForManual();
+            showPage(index + 1);
+        }));
+        followButton = makeAction("暂停跟随", this::toggleFollow);
+        actionItems.add(followButton);
         actionItems.add(makeAction("答题", this::showProblemPanel));
         actionItems.add(makeAction("全览", this::showOverview));
         actionItems.add(makeAction("换课", this::switchLesson));
@@ -212,6 +247,46 @@ public final class LessonActivity extends Activity {
         barParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         barParams.bottomMargin = dp(12);
         root.addView(actionBar, barParams);
+        // 长按底栏：保存或分享当前页。
+        actionBar.setOnClickListener(view -> showChrome());
+        actionBar.setOnLongClickListener(view -> {
+            showChrome();
+            showSlideMenu();
+            return true;
+        });
+
+        GestureDetector gestures = new GestureDetector(this,
+                new GestureDetector.SimpleOnGestureListener() {
+                    @Override public boolean onDown(MotionEvent event) {
+                        return true;
+                    }
+
+                    @Override public boolean onSingleTapUp(MotionEvent event) {
+                        // 单击课件页：显示时完全隐藏工具栏，隐藏时再单击恢复显示。
+                        toggleChrome();
+                        return true;
+                    }
+
+                    @Override public boolean onFling(MotionEvent from, MotionEvent to,
+                                                     float velocityX, float velocityY) {
+                        if (from == null || to == null) return false;
+                        float dx = to.getX() - from.getX();
+                        float dy = to.getY() - from.getY();
+                        if (Math.abs(dx) < dp(72) || Math.abs(dx) < Math.abs(dy) * 1.5f) {
+                            return false;
+                        }
+                        showChrome();
+                        pauseFollowForManual();
+                        // 左滑看上一页，右划看下一页。
+                        showPage(dx < 0 ? index - 1 : index + 1);
+                        return true;
+                    }
+                });
+        root.setClickable(true);
+        root.setOnTouchListener((view, event) -> {
+            gestures.onTouchEvent(event);
+            return false;
+        });
 
         // Keep text and controls out of punch-hole cameras and dynamic islands.
         root.setOnApplyWindowInsetsListener((view, inset) -> {
@@ -226,6 +301,8 @@ public final class LessonActivity extends Activity {
         root.requestApplyInsets();
 
         setContentView(root);
+        chromeReady = true;
+        showChrome();
     }
 
     /** Phones wrap the controls into two rows; tablets and landscape use a single row. */
@@ -245,7 +322,13 @@ public final class LessonActivity extends Activity {
             row.setGravity(Gravity.CENTER);
             int end = Math.min(start + columns, actionItems.size());
             for (int i = start; i < end; i++) {
-                row.addView(actionItems.get(i), new LinearLayout.LayoutParams(0, dp(44), 1));
+                View item = actionItems.get(i);
+                item.setOnLongClickListener(v -> {
+                    showChrome();
+                    showSlideMenu();
+                    return true;
+                });
+                row.addView(item, new LinearLayout.LayoutParams(0, dp(44), 1));
             }
             actionBar.addView(row, new LinearLayout.LayoutParams(-1, dp(44)));
         }
@@ -262,8 +345,219 @@ public final class LessonActivity extends Activity {
         button.setMinimumHeight(0);
         button.setMinWidth(0);
         button.setMinimumWidth(0);
-        button.setOnClickListener(view -> command.run());
+        button.setOnClickListener(view -> {
+            showChrome();
+            command.run();
+        });
         return button;
+    }
+
+    /** 同时显示顶部状态和底部按钮，并重新开始空闲计时。 */
+    private void showChrome() {
+        if (!chromeReady) return;
+        boolean wasHidden = !chromeVisible
+                || actionBar.getVisibility() != View.VISIBLE
+                || status.getVisibility() != View.VISIBLE;
+        chromeVisible = true;
+        chromeHandler.removeCallbacks(barIdle);
+        chromeHandler.postDelayed(barIdle, BAR_IDLE_MS);
+        actionBar.animate().cancel();
+        status.animate().cancel();
+        actionBar.setVisibility(View.VISIBLE);
+        status.setVisibility(View.VISIBLE);
+        if (wasHidden) {
+            actionBar.setAlpha(0f);
+            status.setAlpha(0f);
+            actionBar.animate().alpha(1f).setDuration(200).start();
+            status.animate().alpha(1f).setDuration(200).start();
+        } else {
+            actionBar.setAlpha(1f);
+            status.setAlpha(1f);
+        }
+    }
+
+    /** 完全隐藏顶部状态和底部按钮；淡化结束后设为 GONE，避免透明按钮仍可点击。 */
+    private void hideChrome(boolean animate) {
+        if (!chromeReady) return;
+        chromeVisible = false;
+        chromeHandler.removeCallbacks(barIdle);
+        actionBar.animate().cancel();
+        status.animate().cancel();
+        if (!animate) {
+            actionBar.setAlpha(0f);
+            actionBar.setVisibility(View.GONE);
+            status.setAlpha(0f);
+            status.setVisibility(View.GONE);
+            return;
+        }
+        actionBar.animate().alpha(0f).setDuration(250).withEndAction(() -> {
+            if (!chromeVisible && !leaving && actionBar != null) {
+                actionBar.setVisibility(View.GONE);
+            }
+        }).start();
+        status.animate().alpha(0f).setDuration(250).withEndAction(() -> {
+            if (!chromeVisible && !leaving && status != null) {
+                status.setVisibility(View.GONE);
+            }
+        }).start();
+    }
+
+    private void toggleChrome() {
+        if (chromeVisible) hideChrome(true);
+        else showChrome();
+    }
+
+    /** 手动翻页即视为不再跟老师，避免老师下一次翻页把用户拽走。 */
+    private void pauseFollowForManual() {
+        if (!followTeacher) return;
+        followTeacher = false;
+        if (followButton != null) followButton.setText("跟随");
+    }
+
+    private void toggleFollow() {
+        followTeacher = !followTeacher;
+        if (followButton != null) followButton.setText(followTeacher ? "暂停跟随" : "跟随");
+        if (followTeacher) {
+            resumeTeacherPresentation();
+            Toast.makeText(this, "已恢复跟随教师课件", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "已暂停跟随，可自行翻页", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 恢复跟随时直接跳到老师当前所在的课件和页码。 */
+    private void resumeTeacherPresentation() {
+        String pres = pendingPresentationId;
+        int page = pendingPage;
+        pendingPresentationId = "";
+        pendingPage = -1;
+        if (!pres.trim().isEmpty()
+                && (entry.presentation == null || !pres.equals(entry.presentation.id()))) {
+            loadPresentation(pres, page, false);
+        } else if (page > 0) {
+            showPage(page - 1);
+        }
+    }
+
+    /** 长按底栏：保存或分享当前页。 */
+    private void showSlideMenu() {
+        LessonSession.Slide slide = currentSlide();
+        if (slide == null) {
+            Toast.makeText(this, "还没有可用的课件页", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("第 " + (index + 1) + " 页")
+                .setItems(new String[]{"保存到相册", "调用分享"}, (dialog, which) -> {
+                    if (which == 0) saveCurrentPage();
+                    else shareCurrentPage();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private LessonSession.Slide currentSlide() {
+        LessonSession.Presentation presentation = entry == null ? null : entry.presentation;
+        if (presentation == null || presentation.slides().isEmpty()) return null;
+        int clamped = Math.max(0, Math.min(index, presentation.slides().size() - 1));
+        return presentation.slides().get(clamped);
+    }
+
+    private void saveCurrentPage() {
+        LessonSession.Slide slide = currentSlide();
+        if (slide == null) {
+            Toast.makeText(this, "还没有可用的课件页", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int page = index + 1;
+        status.setText("正在保存第 " + page + " 页…");
+        submit(() -> {
+            Bitmap bitmap = null;
+            try {
+                bitmap = SlidePdf.load(getApplicationContext(), Uri.parse(slide.coverUrl()));
+                saveToGallery(bitmap, page);
+                runOnUiThread(() -> {
+                    if (leaving || isFinishing() || isDestroyed()) return;
+                    Toast.makeText(this, "已保存到相册/风信子", Toast.LENGTH_SHORT).show();
+                    status.setText("第 " + page + " 页已保存到相册");
+                });
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> {
+                    if (leaving || isFinishing() || isDestroyed()) return;
+                    String message = e.getMessage() == null ? "请重试" : e.getMessage();
+                    Toast.makeText(this, "保存失败：" + message, Toast.LENGTH_LONG).show();
+                    status.setText("保存失败：" + message);
+                });
+            } finally {
+                if (bitmap != null) bitmap.recycle();
+            }
+        });
+    }
+
+    private void saveToGallery(Bitmap bitmap, int page) throws IOException {
+        ContentValues values = new ContentValues();
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.CHINA).format(new Date());
+        values.put(MediaStore.Images.Media.DISPLAY_NAME, "风信子-" + stamp + "-P" + page + ".jpg");
+        values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+        values.put(MediaStore.Images.Media.RELATIVE_PATH,
+                Environment.DIRECTORY_PICTURES + "/风信子");
+        values.put(MediaStore.Images.Media.IS_PENDING, 1);
+        Uri target = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+        if (target == null) throw new IOException("无法创建相册图片");
+        try (OutputStream out = getContentResolver().openOutputStream(target)) {
+            if (out == null || !bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                throw new IOException("写入图片失败");
+            }
+        } catch (IOException e) {
+            getContentResolver().delete(target, null, null);
+            throw e;
+        }
+        values.clear();
+        values.put(MediaStore.Images.Media.IS_PENDING, 0);
+        getContentResolver().update(target, values, null, null);
+    }
+
+    private void shareCurrentPage() {
+        LessonSession.Slide slide = currentSlide();
+        if (slide == null) {
+            Toast.makeText(this, "还没有可用的课件页", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final int page = index + 1;
+        status.setText("正在准备分享第 " + page + " 页…");
+        submit(() -> {
+            Bitmap bitmap = null;
+            try {
+                bitmap = SlidePdf.load(getApplicationContext(), Uri.parse(slide.coverUrl()));
+                File dir = new File(getCacheDir(), "share");
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法创建分享缓存");
+                File file = new File(dir, "hyacinthus-" + lessonId + "-p" + page + ".jpg");
+                try (OutputStream out = new FileOutputStream(file)) {
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                        throw new IOException("写入图片失败");
+                    }
+                }
+                Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".files", file);
+                runOnUiThread(() -> {
+                    if (leaving || isFinishing() || isDestroyed()) return;
+                    Intent send = new Intent(Intent.ACTION_SEND)
+                            .setType("image/jpeg")
+                            .putExtra(Intent.EXTRA_STREAM, uri)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send, "分享课件页"));
+                    status.setText("第 " + page + " 页已准备分享");
+                });
+            } catch (IOException | RuntimeException e) {
+                runOnUiThread(() -> {
+                    if (leaving || isFinishing() || isDestroyed()) return;
+                    String message = e.getMessage() == null ? "请重试" : e.getMessage();
+                    Toast.makeText(this, "分享失败：" + message, Toast.LENGTH_LONG).show();
+                    status.setText("分享失败：" + message);
+                });
+            } finally {
+                if (bitmap != null) bitmap.recycle();
+            }
+        });
     }
 
     private void hideSystemBars() {
@@ -421,11 +715,17 @@ public final class LessonActivity extends Activity {
                 String pres = event.optString("presentation", presentationId(event));
                 // Seed the timeline so late joiners see problems already published in this lesson.
                 parseTimeline(event.optJSONArray("timeline"), pres, null);
-                if (!pres.trim().isEmpty()) loadPresentation(pres, pageOf(event), false);
+                if (!pres.trim().isEmpty()) {
+                    if (shouldFollowTeacher()) loadPresentation(pres, pageOf(event), false);
+                    else rememberTeacherPosition(pres, pageOf(event));
+                }
             }
             case "presentationupdated", "presentationcreated" -> {
                 String pres = event.optString("presentation", presentationId(event));
-                if (!pres.trim().isEmpty()) loadPresentation(pres, -1, true);
+                if (!pres.trim().isEmpty()) {
+                    if (shouldFollowTeacher()) loadPresentation(pres, -1, true);
+                    else rememberTeacherPosition(pres, -1);
+                }
             }
             case "slide", "slideupdated", "presentationon", "slideshow" -> handleSlideEvent(event);
             case "unlockproblem", "problem" -> handleProblemEvent(event);
@@ -437,21 +737,7 @@ public final class LessonActivity extends Activity {
                     : event.optJSONObject("remark").optString("prob", ""));
             case "showfinished", "presentationoff", "presentationstop" ->
                     runOnUiThread(() -> status.setText("老师已结束课件放映"));
-            case "lessonfinished" -> {
-                runOnUiThread(() -> status.setText("课堂已结束"));
-                YktLogin.Session session = YktLogin.load(this);
-                String endedLesson = lessonId;
-                if (session != null && endedLesson != null) {
-                    io.execute(() -> {
-                        try {
-                            Cloud.reportLessonEnd(getApplicationContext(),
-                                    session.userId(), endedLesson);
-                        } catch (IOException ignored) {
-                            // 离线时由服务端定时回收
-                        }
-                    });
-                }
-            }
+            case "lessonfinished" -> runOnUiThread(() -> status.setText("课堂已结束"));
             default -> {
             }
         }
@@ -511,7 +797,10 @@ public final class LessonActivity extends Activity {
                 if (open) hasOpen = true;
             }
         }
-        if (!pres.trim().isEmpty()) loadPresentation(pres, page, false);
+        if (!pres.trim().isEmpty()) {
+            if (shouldFollowTeacher()) loadPresentation(pres, page, false);
+            else rememberTeacherPosition(pres, page);
+        }
         if (hasOpen) {
             runOnUiThread(() -> {
                 if (!openProblems.isEmpty()
@@ -536,6 +825,11 @@ public final class LessonActivity extends Activity {
             if (slideIndex < 0) slideIndex = slide.optInt("index", slide.optInt("slideindex", -1));
         }
         if (page < 0 && slideIndex >= 0) page = slideIndex + 1;
+        if (!shouldFollowTeacher()) {
+            rememberTeacherPosition(pres, page);
+            if (page > 0) status.setText("老师在第 " + page + " 页 · 已暂停跟随");
+            return;
+        }
         String active = entry.presentation == null ? entry.activePresentationId : entry.presentation.id();
         if (!pres.trim().isEmpty() && !pres.equals(active)) {
             loadPresentation(pres, page, false);
@@ -548,6 +842,16 @@ public final class LessonActivity extends Activity {
         int page = event.optInt("si", event.optInt("page", -1));
         if (page < 0) page = event.optInt("slideindex", event.optInt("index", -1));
         return page;
+    }
+
+    /** 暂停跟随后，首次进入仍需加载课件，否则暂停的用户会一直黑屏。 */
+    private boolean shouldFollowTeacher() {
+        return followTeacher || entry.presentation == null;
+    }
+
+    private void rememberTeacherPosition(String pres, int page) {
+        if (pres != null && !pres.trim().isEmpty()) pendingPresentationId = pres;
+        if (page > 0) pendingPage = page;
     }
 
     private static String presentationId(JSONObject event) {
@@ -677,6 +981,7 @@ public final class LessonActivity extends Activity {
                 cell.addView(label, new LinearLayout.LayoutParams(-1, -2));
                 cell.setOnClickListener(view -> {
                     dialog.dismiss();
+                    pauseFollowForManual();
                     showPage(page);
                 });
                 GridLayout.LayoutParams params = new GridLayout.LayoutParams();
@@ -799,7 +1104,7 @@ public final class LessonActivity extends Activity {
         long now = event.optLong("now", System.currentTimeMillis());
         long dt = event.optLong("dt", 0);
         if (limit <= 0) {
-            problemDeadlines.remove(id);
+            markProblemClosed(id);
             return;
         }
         long remaining = limit * 1000L - Math.max(0, now - (dt > 0 ? dt : now));
@@ -838,8 +1143,9 @@ public final class LessonActivity extends Activity {
         problemPrefs.edit().putStringSet(doneKey, saved).apply();
     }
 
-    private void addProblem(LessonSession.Problem problem, int limit, long dt, boolean open) {        if (problem == null || problem.id().trim().isEmpty()
-                || answeredProblems.contains(problem.id()) || closedProblems.contains(problem.id())) {
+    private void addProblem(LessonSession.Problem problem, int limit, long dt, boolean open) {
+        if (problem == null || problem.id().trim().isEmpty()
+                || answeredProblems.contains(problem.id())) {
             return;
         }
         if (dt > 0) problemTimes.put(problem.id(), secondsOf(dt));
@@ -1038,9 +1344,7 @@ public final class LessonActivity extends Activity {
             input.setTextColor(ui.onSurface);
             card.addView(input);
         } else if (problem.options().isEmpty()) {
-            TextView empty = ui.body(this, "该题选项需要查看上方原题图片", ui.onSurfaceVariant, 13);
-            empty.setPadding(0, dp(4), 0, dp(4));
-            card.addView(empty);
+            appendImageOptions(problem, card, radio, boxes, ui);
         } else if (problem.isMultiple()) {
             for (LessonSession.Option option : problem.options()) {
                 CheckBox box = new CheckBox(this);
@@ -1074,8 +1378,6 @@ public final class LessonActivity extends Activity {
         CardBinding binding = new CardBinding(radio, input, countdown, state, submit);
         binding.boxes.addAll(boxes);
         cards.put(problem.id(), binding);
-        Button ai = ui.text(this, "AI辅助", () -> askAi(problem, binding));
-        footer.addView(ai, footer.getChildCount() - 1);
         submit.setOnClickListener(view -> submitCard(problem, binding));
         problemCards.addView(card);
         if (problemTitle != null) {
@@ -1089,6 +1391,35 @@ public final class LessonActivity extends Activity {
             if (option.text() != null && !option.text().trim().isEmpty()) return true;
         }
         return false;
+    }
+
+    /** 选项印在题干图片里时，接口不会有选项文本；补一组字母供选择与提交。 */
+    private void appendImageOptions(LessonSession.Problem problem, LinearLayout card,
+                                    RadioGroup radio, List<CheckBox> boxes, Ui ui) {
+        TextView hint = ui.body(this, "选项在图片中，请按图片选择对应字母",
+                ui.onSurfaceVariant, 13);
+        hint.setPadding(0, dp(4), 0, dp(4));
+        card.addView(hint);
+        String[] labels = {"A", "B", "C", "D", "E", "F"};
+        if (problem.isMultiple()) {
+            for (String label : labels) {
+                CheckBox box = new CheckBox(this);
+                box.setText(label);
+                box.setTag(label);
+                box.setTextColor(ui.onSurface);
+                boxes.add(box);
+                card.addView(box);
+            }
+        } else {
+            for (String label : labels) {
+                RadioButton button = new RadioButton(this);
+                button.setText(label);
+                button.setTag(label);
+                button.setTextColor(ui.onSurface);
+                radio.addView(button);
+            }
+            card.addView(radio);
+        }
     }
 
     private static String optionText(LessonSession.Option option) {
@@ -1106,91 +1437,6 @@ public final class LessonActivity extends Activity {
         } catch (Throwable error) {
             return value;
         }
-    }
-
-    /** 用云端 AI 给出推荐答案并回填到卡片；结果仅供参考。 */
-    private void askAi(LessonSession.Problem problem, CardBinding binding) {
-        YktLogin.Session session = YktLogin.load(this);
-        if (session == null || !Cloud.consentAgreed(this, session.userId())
-                || !Cloud.registered(this, session.userId())) {
-            Toast.makeText(this, "请先在设置开启云端共享", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        binding.status.setText("AI 正在作答…");
-        submit(() -> {
-            try {
-                List<String> options = new ArrayList<>();
-                for (LessonSession.Option option : problem.options()) {
-                    options.add(option.text() == null ? "" : plainText(option.text(), 300));
-                }
-                String question = plainText(problem.body(), 4000);
-                String image = "";
-                if (question.trim().isEmpty() && !problem.coverUrl().trim().isEmpty()) {
-                    Bitmap bitmap = SlidePdf.load(getApplicationContext(), Uri.parse(problem.coverUrl()));
-                    image = toDataUrl(bitmap);
-                }
-                Cloud.Answer answer = Cloud.answer(getApplicationContext(), session.userId(),
-                        question, options, problem.typeName(), image, lessonId);
-                runOnUiThread(() -> applyAiAnswer(problem, binding, answer));
-            } catch (IOException | RuntimeException e) {
-                String message = e.getMessage() == null ? "AI 请求失败" : e.getMessage();
-                runOnUiThread(() -> {
-                    if (leaving || isFinishing() || isDestroyed()) return;
-                    binding.status.setText(message);
-                });
-            }
-        });
-    }
-
-    private void applyAiAnswer(LessonSession.Problem problem, CardBinding binding, Cloud.Answer answer) {
-        if (leaving || isFinishing() || isDestroyed()) return;
-        String choice = answer.choice() == null ? "" : answer.choice().trim().toUpperCase(Locale.ROOT);
-        List<String> picks = new ArrayList<>();
-        if (!choice.isEmpty()) picks.add(choice);
-        for (String alt : answer.alternatives()) {
-            if (alt != null && !alt.trim().isEmpty()) picks.add(alt.trim().toUpperCase(Locale.ROOT));
-        }
-        for (String pick : picks) selectOption(problem, binding, pick, pick.equals(choice));
-        if (problem.isText() && answer.text() != null && !answer.text().trim().isEmpty()) {
-            binding.input.setText(answer.text().trim());
-        }
-        binding.status.setText(choice.isEmpty() ? "AI 已填入答案" : "AI 推荐 " + choice);
-        String message = answer.explain() == null || answer.explain().trim().isEmpty()
-                ? "AI 没有返回解析。" : answer.explain();
-        new AlertDialog.Builder(this).setTitle("AI 辅助 · 仅供参考")
-                .setMessage(message)
-                .setPositiveButton("知道了", null)
-                .show();
-    }
-
-    private void selectOption(LessonSession.Problem problem, CardBinding binding,
-                              String label, boolean recommended) {
-        if (problem.isMultiple()) {
-            for (CheckBox box : binding.boxes) {
-                if (!label.equals(box.getTag())) continue;
-                box.setChecked(true);
-                if (recommended && !box.getText().toString().contains("（AI推荐）")) {
-                    box.setText(box.getText() + "（AI推荐）");
-                }
-            }
-            return;
-        }
-        if (binding.radio == null) return;
-        for (int i = 0; i < binding.radio.getChildCount(); i++) {
-            View child = binding.radio.getChildAt(i);
-            if (!(child instanceof RadioButton) || !label.equals(child.getTag())) continue;
-            RadioButton button = (RadioButton) child;
-            button.setChecked(true);
-            if (recommended && !button.getText().toString().contains("（AI推荐）")) {
-                button.setText(button.getText() + "（AI推荐）");
-            }
-        }
-    }
-
-    private static String toDataUrl(Bitmap bitmap) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out);
-        return "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
     }
 
     private void submitCard(LessonSession.Problem problem, CardBinding binding) {
@@ -1233,9 +1479,12 @@ public final class LessonActivity extends Activity {
                         markAnswered(problem.id());
                         markCardDone(binding, "已在其他端作答");
                     } else if (answer.code() == 50026) {
+                        // 老师收题后仍应保留补答入口；补交通道暂时失败时允许继续重试。
                         closedProblems.add(problem.id());
-                        binding.status.setText("题目已结束");
-                        binding.submit.setEnabled(false);
+                        problemDeadlines.remove(problem.id());
+                        binding.status.setText("已收题 · 补交未成功，可重试");
+                        binding.submit.setEnabled(true);
+                        refreshCountdowns();
                     } else {
                         binding.submit.setEnabled(true);
                     }
@@ -1262,20 +1511,28 @@ public final class LessonActivity extends Activity {
         if (binding.input != null) binding.input.setEnabled(false);
     }
 
-    private void finishProblem(String id) {
-        if (id == null) id = "";
-        String problemId = id;
+    /** 老师收题但课堂仍在进行：保留卡片与提交按钮，提交时自动走官方补交通道。 */
+    private void markProblemClosed(String id) {
+        if (id == null || id.trim().isEmpty()) return;
+        String problemId = id.trim();
         runOnUiThread(() -> {
-            if (problemId.trim().isEmpty()) return;
+            if (leaving || isFinishing() || isDestroyed()) return;
             closedProblems.add(problemId);
             problemDeadlines.remove(problemId);
             CardBinding binding = cards.get(problemId);
-            if (binding != null) {
-                binding.status.setText("题目已结束");
-                binding.submit.setEnabled(false);
+            if (binding != null && !answeredProblems.contains(problemId)) {
+                binding.status.setText("老师已收题 · 可补答");
+                binding.submit.setEnabled(true);
+                enableAnswerInputs(binding);
             }
             refreshCountdowns();
         });
+    }
+
+    private void finishProblem(String id) {
+        if (id == null) id = "";
+        if (id.trim().isEmpty()) return;
+        markProblemClosed(id.trim());
     }
 
     private void refreshCountdowns() {
@@ -1284,6 +1541,11 @@ public final class LessonActivity extends Activity {
         Ui ui = Ui.of(this);
         for (Map.Entry<String, CardBinding> item : cards.entrySet()) {
             CardBinding binding = item.getValue();
+            if (closedProblems.contains(item.getKey())) {
+                binding.countdown.setText("已收题 · 可补答");
+                binding.countdown.setTextColor(0xffc0392b);
+                continue;
+            }
             Long deadline = problemDeadlines.get(item.getKey());
             if (deadline == null) {
                 binding.countdown.setText("不限时");
@@ -1420,6 +1682,7 @@ public final class LessonActivity extends Activity {
         leaving = true;
         socketGeneration++;
         ticker.removeCallbacks(countdownTick);
+        chromeHandler.removeCallbacksAndMessages(null);
         if (problemPanel != null && problemPanel.isShowing()) problemPanel.dismiss();
         if (socket != null) socket.close();
         prefetch.shutdownNow();
