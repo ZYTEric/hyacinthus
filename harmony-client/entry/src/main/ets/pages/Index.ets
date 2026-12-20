@@ -118,16 +118,7 @@ struct Index {
   }
 
   /** 新账号或从未选择过共享方式时补一次授权询问，否则该账号不会进入云端代签池。 */
-  private async ensureCloudConsent(): Promise<void> {
-    return;
-    const account = this.store.active();
-    if (account === null) {
-      return;
-    }
-    if (!await CloudClient.shared().consentDecided(account.uid)) {
-      this.showConsentDialog();
-    }
-  }
+  private async ensureCloudConsent(): Promise<void> { }
 
   private deleteAccount(uid: string): void {
     this.store.remove(uid).then(() => {
@@ -209,74 +200,9 @@ struct Index {
   }
 
   /** 把本机所有已授权账号的课堂池同步到云端。 */
-  private async syncCloudAll(): Promise<void> {
-    return;
-    const active = this.store.active();
-    // 当前账号看到的课堂要让本机所有账号都登记：
-    // 同一台设备上的小号往往还没进过这节课，各自拉 on-lesson 会拿到空列表，导致代签池漏人。
-    const activeIds = this.classroomIds(this.lessons);
-    for (const account of this.store.accounts) {
-      if (!await CloudClient.shared().consentAgreed(account.uid)) {
-        continue;
-      }
-      const ids: string[] = activeIds.slice();
-      if (active === null || account.uid !== active.uid) {
-        try {
-          const own = this.classroomIds(await YktApi.shared().activeLessons(account.cookie));
-          for (const id of own) {
-            if (ids.indexOf(id) < 0) {
-              ids.push(id);
-            }
-          }
-        } catch (error) {
-          hilog.warn(0x0000, 'Hyacinthus', 'cloud sync %{public}s: own lessons failed %{public}s',
-            account.uid, (error as Error).message);
-        }
-      }
-      // 即使当前没有进行中的课堂也要注册：先拿到 clientToken，课堂列表由服务端按 Cookie 刷新。
-      try {
-        await CloudClient.shared().syncSession(account, ids);
-        hilog.info(0x0000, 'Hyacinthus', 'cloud sync ok %{public}s rooms=%{public}d',
-          account.uid, ids.length);
-      } catch (error) {
-        // 网络恢复后再同步
-        hilog.warn(0x0000, 'Hyacinthus', 'cloud sync failed %{public}s: %{public}s',
-          account.uid, (error as Error).message);
-      }
-    }
-    await this.refreshCloudState();
-  }
+  private async syncCloudAll(): Promise<void> { }
 
-  private showConsentDialog(): void {
-    return;
-    const account = this.store.active();
-    if (account === null) {
-      return;
-    }
-    promptAction.showDialog({
-      title: '云端共享说明',
-      message: '开启共享后：\n\n'
-        + '• 当前账号的雨课堂会话会被加密保存在自建服务；\n'
-        + '• 同学扫到动态码时，云端会为同课堂成员自动签到；\n'
-        + '• 共享会话可解锁 AI 辅助答题；\n'
-        + '• 每次登录或切换账号都会自动同步最新会话；\n'
-        + '• 可随时撤回，撤回后只保留本地功能。\n\n'
-        + '不同意也可以继续使用本机签到、课件和 PDF 导出。',
-      buttons: [
-        { text: '仅本地', color: '#666666' },
-        { text: '同意共享', color: '#5B3FD9' }
-      ]
-    }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      const agree = result.index === 1;
-      CloudClient.shared().setConsent(account.uid, agree).then(() => {
-        this.refreshCloudState();
-        if (agree) {
-          this.syncCloudAll();
-        }
-      });
-    }).catch(() => {
-    });
-  }
+  private showConsentDialog(): void { }
 
   private async enterLesson(lesson: Lesson): Promise<void> {
     const account = this.store.active();
