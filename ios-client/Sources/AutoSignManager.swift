@@ -54,7 +54,7 @@ enum SignPrefs {
 }
 
 /// 本机自动签到任务：每 3 秒检查进行中的课堂，按延迟用巡课入口（91/92）签到。
-/// 完全在本机执行，不依赖云端共享；退到后台时用后台任务尽量延续轮询。
+/// 完全在本机执行；退到后台时用后台任务尽量延续轮询。
 @MainActor
 final class AutoSignManager: ObservableObject {
     static let shared = AutoSignManager()

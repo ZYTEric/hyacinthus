@@ -6,7 +6,6 @@ import { CacheStore } from '../common/FileCache';
 import { PdfExporter } from '../common/PdfExport';
 import { LessonSocket } from '../common/Socket';
 import { Store } from '../common/Store';
-import { CloudClient, AiAnswer } from '../common/CloudClient';
 import { SlideMedia } from '../common/SlideMedia';
 import { Account, AnswerResult, LessonEntry, Presentation, Problem, ProblemOption, Slide } from '../common/Models';
 
@@ -60,7 +59,6 @@ struct LessonPage {
   @State problems: Problem[] = [];
   @State answers: Map<string, string> = new Map();
   @State submitting: string = '';
-  @State aiBusy: string = '';
   @State exporting: boolean = false;
   @State exportStatus: string = '';
   @State nowTs: number = Date.now();
@@ -363,10 +361,6 @@ struct LessonPage {
     }
     if (op === 'lessonfinished') {
       this.status = '课堂已结束';
-      const account = Store.shared().active();
-      if (account !== null) {
-        CloudClient.shared().reportLessonEnd(account.uid, this.lessonId);
-      }
       return;
     }
     if (op === 'showfinished' || op === 'presentationoff' || op === 'presentationstop') {
@@ -1319,102 +1313,6 @@ struct LessonPage {
       result.push({ label: label, text: label });
     }
     return result;
-  }
-
-  /** 把题干富文本转成纯文本；避免畸形 HTML 影响 AI 请求。 */
-  private plainText(html: string, limit: number): string {
-    if (html === undefined || html === null || html.trim().length === 0) {
-      return '';
-    }
-    let value = html.length > limit ? html.substring(0, limit) : html;
-    value = value.replace(/<[^>]*>/g, ' ');
-    value = value.replace(/&nbsp;/g, ' ');
-    value = value.replace(/&lt;/g, '<');
-    value = value.replace(/&gt;/g, '>');
-    value = value.replace(/&quot;/g, '"');
-    value = value.replace(/&#39;/g, "'");
-    value = value.replace(/&amp;/g, '&');
-    return value.replace(/\s+/g, ' ').trim();
-  }
-
-  /** 用云端 AI 给出推荐答案并回填；结果仅供参考。 */
-  private async askAi(problem: Problem): Promise<void> {
-    const account = this.account();
-    if (account === null || this.entry === null) {
-      promptAction.showToast({ message: '请先进入课堂' });
-      return;
-    }
-    if (!await CloudClient.shared().consentAgreed(account.uid)
-      || !await CloudClient.shared().registered(account.uid)) {
-      promptAction.showToast({ message: '请先在设置开启云端共享' });
-      return;
-    }
-    if (this.aiBusy.length > 0) {
-      return;
-    }
-    this.aiBusy = problem.id;
-    try {
-      const options: string[] = [];
-      for (const option of problem.options) {
-        options.push(this.plainText(option.text, 300));
-      }
-      const question = this.plainText(problem.body, 4000);
-      // 题干为空，或选择题的选项只印在图片里时，直接把整页图片交给搜题酱。
-      const imageQuestion = question.trim().length === 0
-        || (!(problem.type >= 4) && !this.hasOptionText(problem));
-      let image = '';
-      if (imageQuestion && problem.cover.length > 0) {
-        try {
-          const bytes = await SlideMedia.slideBytes(this.context, problem.cover);
-          image = await SlideMedia.toDataUrl(bytes);
-        } catch (error) {
-          hilog.warn(0x0000, 'Hyacinthus', 'ai image failed: %{public}s', (error as Error).message);
-        }
-      }
-      const answer = await CloudClient.shared().aiAnswer(account.uid, question, options,
-        this.typeName(problem), image, this.entry.lessonId);
-      this.applyAi(problem, answer);
-    } catch (error) {
-      promptAction.showToast({ message: (error as Error).message });
-    } finally {
-      this.aiBusy = '';
-    }
-  }
-
-  private applyAi(problem: Problem, answer: AiAnswer): void {
-    const choice = answer.choice.trim().toUpperCase();
-    if (problem.type >= 4) {
-      if (answer.text.length > 0) {
-        this.setText(problem, answer.text.trim());
-      }
-    } else {
-      const picks: string[] = [];
-      if (choice.length > 0) {
-        picks.push(choice);
-      }
-      if (problem.type === 2) {
-        for (const alt of answer.alternatives) {
-          const label = alt.trim().toUpperCase();
-          if (label.length > 0 && picks.indexOf(label) < 0) {
-            picks.push(label);
-          }
-        }
-      }
-      if (picks.length > 0) {
-        const next: Map<string, string> = new Map();
-        this.answers.forEach((value: string, key: string) => {
-          next.set(key, value);
-        });
-        next.set(problem.id, picks.join(','));
-        this.answers = next;
-      }
-    }
-    const message = answer.explain.length > 0 ? answer.explain : 'AI 没有返回解析。';
-    promptAction.showDialog({
-      title: 'AI 辅助 · 仅供参考',
-      message: message,
-      buttons: [{ text: '知道了', color: '#5B3FD9' }]
-    });
   }
 
   @Builder

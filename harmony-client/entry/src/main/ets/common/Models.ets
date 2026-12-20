@@ -214,15 +214,6 @@ export interface QrEnvelope {
   data: QrData;
 }
 
-/** 云端代签结果。 */
-export interface CloudCheckin {
-  ok: boolean;
-  ignored?: boolean;
-  lessonId: string;
-  classroomId: string;
-  at: number;
-}
-
 export interface QrVerifyData {
   lessonId?: string;
   lesson_id?: string;

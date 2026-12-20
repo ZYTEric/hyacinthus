@@ -4,7 +4,6 @@ import { common, abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 import { geoLocationManager } from '@kit.LocationKit';
 import { DynamicQrError, NEED_CAPTCHA, YktApi } from '../common/Api';
 import { webview } from '@kit.ArkWeb';
-import { CloudClient, CloudScanWindow } from '../common/CloudClient';
 import { scanBarcode } from '@kit.ScanKit';
 import { CacheStore, CachedInfo } from '../common/FileCache';
 import { Store } from '../common/Store';
@@ -31,9 +30,6 @@ struct Index {
   @State geoDetail: string = '';
   @State cached: CachedInfo[] = [];
   @State currentTab: number = 0;
-  @State cloudStatus: string = '未登录';
-  @State cloudReady: boolean = false;
-  @State aiAuto: boolean = false;
   /** 登录方式：qr / password / sms。 */
   @State loginMode: string = 'qr';
   @State loginAccount: string = '';
@@ -61,8 +57,6 @@ struct Index {
   /** 课堂列表请求序号与所属账号：切号后丢弃旧请求结果。 */
   private lessonsToken: number = 0;
   private lessonsAccount: string = '';
-  /** 巡课签到前有待关闭的扫码窗口。 */
-  private scanWindowId: string = '';
   private signBinding: boolean = false;
 
   aboutToAppear(): void {
@@ -85,11 +79,9 @@ struct Index {
     const context = getContext(this) as common.UIAbilityContext;
     this.context = context;
     await this.store.init(context);
-    await CloudClient.shared().init(context);
     await SignPrefs.shared().init(context);
     this.syncAccounts();
     this.refreshCache();
-    await this.refreshCloudState();
     await this.loadSignPrefs();
     await this.syncAutoSign();
     if (this.store.active() !== null) {
@@ -284,9 +276,6 @@ struct Index {
     });
   }
 
-  /** 新账号或从未选择过共享方式时补一次授权询问，否则该账号不会进入云端代签池。 */
-  private async ensureCloudConsent(): Promise<void> { }
-
   private deleteAccount(uid: string): void {
     this.store.remove(uid).then(() => {
       this.syncAccounts();
@@ -323,7 +312,6 @@ struct Index {
       this.lessons = rows;
       this.lessonsAccount = account.uid;
       this.statusText = '';
-      await this.syncCloudAll();
     } catch (error) {
       if (token !== this.lessonsToken || this.store.active()?.uid !== account.uid) {
         return;
@@ -333,44 +321,6 @@ struct Index {
       this.busy = false;
     }
   }
-
-  private async refreshCloudState(): Promise<void> {
-    const account = this.store.active();
-    if (account === null) {
-      this.cloudStatus = '未登录';
-      this.cloudReady = false;
-      this.aiAuto = false;
-      return;
-    }
-    const agreed = await CloudClient.shared().consentAgreed(account.uid);
-    const registered = await CloudClient.shared().registered(account.uid);
-    if (agreed) {
-      this.cloudStatus = registered ? '已共享到云端' : '已同意共享，等待同步…';
-    } else if (await CloudClient.shared().consentDecided(account.uid)) {
-      this.cloudStatus = '仅本地模式';
-    } else {
-      this.cloudStatus = '尚未选择共享方式';
-    }
-    this.cloudReady = agreed && registered;
-    this.aiAuto = await CloudClient.shared().aiAuto(account.uid);
-  }
-
-  private classroomIds(lessons: Lesson[]): string[] {
-    const ids: string[] = [];
-    for (const lesson of lessons) {
-      ids.push(lesson.id);
-      const classroomId = lesson.classroomId;
-      if (classroomId !== undefined && classroomId.length > 0) {
-        ids.push(classroomId);
-      }
-    }
-    return ids;
-  }
-
-  /** 把本机所有已授权账号的课堂池同步到云端。 */
-  private async syncCloudAll(): Promise<void> { }
-
-  private showConsentDialog(): void { }
 
   private async enterLesson(lesson: Lesson): Promise<void> {
     const account = this.store.active();
@@ -408,18 +358,6 @@ struct Index {
     }
     this.signingId = lesson.id;
     try {
-      if (await CloudClient.shared().registered(account.uid)) {
-        try {
-          const checkin = await CloudClient.shared().lastCheckin(account.uid);
-          if (checkin !== null && checkin.ok && checkin.classroomId === lesson.id
-            && Date.now() - checkin.at < 15 * 60 * 1000) {
-            this.showCheckedInDialog(lesson);
-            return;
-          }
-        } catch (error) {
-          // 云端状态未知，继续本机签到
-        }
-      }
       const entry = await YktApi.shared().checkin(lesson.id, account);
       this.store.entries.set(lesson.id, entry);
       promptAction.showToast({ message: '已进入课堂' });
@@ -432,48 +370,6 @@ struct Index {
     } finally {
       this.signingId = '';
     }
-  }
-
-  private async revokeCloud(): Promise<void> {
-    const account = this.store.active();
-    if (account === null) {
-      return;
-    }
-    try {
-      await CloudClient.shared().setAiAuto(account.uid, false);
-    } catch (error) {
-      // 离线时仅收回本机令牌
-    }
-    await CloudClient.shared().revokeServer(account.uid);
-    await CloudClient.shared().revoke(account.uid);
-    await this.refreshCloudState();
-    promptAction.showToast({ message: '已撤回云端共享' });
-  }
-
-  private async setAiAuto(enabled: boolean): Promise<void> {
-    const account = this.store.active();
-    if (account === null || !this.cloudReady) {
-      return;
-    }
-    this.aiAuto = enabled;
-    await CloudClient.shared().setAiAuto(account.uid, enabled);
-    promptAction.showToast({ message: enabled ? '已开启云端自动答题' : '已关闭云端自动答题' });
-  }
-
-  private showCheckedInDialog(lesson: Lesson): void {
-    promptAction.showDialog({
-      title: '已签到',
-      message: '云端已为当前账号完成签到。',
-      buttons: [
-        { text: '知道了', color: '#666666' },
-        { text: '仍要扫码签到', color: '#5B3FD9' }
-      ]
-    }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      if (result.index === 1) {
-        this.startDynamicScan(lesson);
-      }
-    }).catch(() => {
-    });
   }
 
   /**
@@ -521,7 +417,7 @@ struct Index {
     });
   }
 
-  /** 巡课签到成功后直接进入课堂；若之前有扫码窗口先关闭。 */
+  /** 巡课签到成功后直接进入课堂。 */
   private async runPatrolSign(lesson: Lesson): Promise<void> {
     const account = this.store.active();
     if (account === null) {
@@ -535,10 +431,6 @@ struct Index {
     this.signingId = lesson.id;
     this.statusText = '正在使用巡课签到…';
     try {
-      if (this.scanWindowId.length > 0) {
-        await CloudClient.shared().closeScanWindow(account.uid, this.scanWindowId);
-        this.scanWindowId = '';
-      }
       const entry = await YktApi.shared().checkinByPatrol(lesson.id, account);
       this.store.entries.set(lesson.id, entry);
       this.statusText = '';
@@ -554,39 +446,18 @@ struct Index {
     }
   }
 
-  /** 调用系统扫码，扫到动态码后让云端推进同一个 30 秒窗口；多人未完成时继续扫下一张。 */
+  /** 调用系统扫码，扫到雨课堂动态码后本机完成校验与签到；失败提示重试并允许继续扫。 */
   private async startDynamicScanQr(lesson: Lesson): Promise<void> {
     const account = this.store.active();
     const context = this.context;
     if (account === null || context === null) {
+      promptAction.showToast({ message: '请先扫码登录' });
       return;
     }
-    const uid = account.uid;
-    let cloud = await CloudClient.shared().registered(uid);
-    // 发起共享前把「当前课堂」写进本机所有已授权账号的云端池：
-    // 其他账号往往还没进过这节课，按自己的 on-lesson 同步会漏掉它，fan-out 就只能签到自己。
-    const ids = this.classroomIds(this.lessons);
-    if (ids.indexOf(lesson.id) < 0) {
-      ids.push(lesson.id);
+    if (this.busy) {
+      return;
     }
-    if (lesson.classroomId !== undefined && lesson.classroomId.length > 0
-      && ids.indexOf(lesson.classroomId) < 0) {
-      ids.push(lesson.classroomId);
-    }
-    for (const member of this.store.accounts) {
-      if (!await CloudClient.shared().consentAgreed(member.uid)) {
-        continue;
-      }
-      try {
-        await CloudClient.shared().syncSession(member, ids);
-      } catch (error) {
-        hilog.warn(0x0000, 'Hyacinthus', 'cloud presync %{public}s failed: %{public}s',
-          member.uid, (error as Error).message);
-      }
-    }
-    cloud = await CloudClient.shared().registered(uid);
     let lastCode = '';
-    let windowId = '';
     for (let round = 0; round < 6; round++) {
       let code = '';
       try {
@@ -596,8 +467,8 @@ struct Index {
         return;
       }
       if (code.length === 0 || !code.includes('/api/v3/lesson/check-in/dynamic-qr-code')) {
-        promptAction.showToast({ message: '不是课堂动态码' });
-        return;
+        promptAction.showToast({ message: '不是课堂动态码，请重新扫描' });
+        continue;
       }
       if (code === lastCode) {
         promptAction.showToast({ message: '请等二维码刷新后再扫' });
@@ -606,144 +477,22 @@ struct Index {
       lastCode = code;
       this.busy = true;
       this.statusText = '签到中…';
-      // 第一次扫码开窗，之后每次二维码刷新都推进同一个 30 秒窗口，
-      // 让云端用新码继续补签尚未签到的账号。
-      const opened = await this.openScanWindow(uid, lesson.id, lesson.classroomId ?? '',
-        code, windowId);
-      windowId = opened === null ? '' : opened.sessionId;
-      this.scanWindowId = windowId;
-      // 本机账号没进云端代签池时，云端任务里不会有它，必须自己直接签；
-      // 云端仍会按课堂池给其他账号代签，保证「一人扫码，全课堂受益」。
-      let localEntry: LessonEntry | null = null;
-      if (!cloud) {
-        try {
-          localEntry = await YktApi.shared().joinByDynamicQr(code, account);
-        } catch (error) {
-          hilog.warn(0x0000, 'Hyacinthus', 'local join failed: %{public}s',
-            (error as Error).message);
-        }
-      }
-      const polled = opened === null ? null : await this.pollScanWindow(uid, opened);
-      const total = polled === null ? 0 : polled.total;
-      const remaining = polled === null ? -1 : polled.remaining;
-      const expiresInMs = polled === null ? 0 : polled.expiresInMs;
-      const allDone = polled !== null && !polled.running && (total === 0 || remaining <= 0);
-      if (allDone) {
-        this.busy = false;
+      try {
+        const entry = await YktApi.shared().joinByDynamicQr(code, account);
+        this.store.entries.set(lesson.id, entry);
         this.statusText = '';
         promptAction.showToast({ message: '扫码完成' });
-        if (localEntry !== null) {
-          this.store.entries.set(lesson.id, localEntry);
-          router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
-        } else {
-          await this.enterAfterCloudCheckin(lesson, account);
-        }
+        router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
         return;
-      }
-      if (polled === null) {
-        // 云端不可用或窗口查询失败：本机兜底签到
-        let entry = localEntry;
-        if (entry === null) {
-          try {
-            entry = await YktApi.shared().joinByDynamicQr(code, account);
-          } catch (error) {
-            entry = null;
-          }
-        }
-        if (entry !== null) {
-          this.store.entries.set(lesson.id, entry);
-          this.busy = false;
-          this.statusText = '';
-          promptAction.showToast({ message: '扫码完成' });
-          router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
-          return;
-        }
-      }
-      this.busy = false;
-      this.statusText = '';
-      const roundNumber = round + 1;
-      if (roundNumber >= 3) {
-        // 同一个未签账号已扫满 3 轮二维码：主动关窗并收尾，不再继续等待。
-        if (polled !== null) {
-          await CloudClient.shared().closeScanWindow(uid, polled.sessionId);
-          this.scanWindowId = '';
-        }
-        let selfOk = false;
-        try {
-          const mine = await CloudClient.shared().lastCheckin(uid);
-          selfOk = mine !== null && (mine.ok || mine.ignored === true)
-            && mine.at >= Date.now() - 120000;
-        } catch (error) {
-          selfOk = false;
-        }
-        if (selfOk) {
-          promptAction.showToast({ message: '扫码完成' });
-          if (localEntry !== null) {
-            this.store.entries.set(lesson.id, localEntry);
-            router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
-          } else {
-            await this.enterAfterCloudCheckin(lesson, account);
-          }
-        } else {
-          promptAction.showToast({ message: '扫码窗口已关闭，可进入课堂' });
-        }
-        return;
-      }
-      if (expiresInMs > 0) {
-        promptAction.showToast({ message: '已识别二维码，请继续对准屏幕等待下一张' });
-      } else {
-        promptAction.showToast({ message: '本轮扫码已结束，可进入课堂' });
-        return;
-      }
-    }
-    promptAction.showToast({ message: '扫码窗口关闭，可进入课堂' });
-  }
-
-  /** 开窗或推进窗口；窗口刚好过期时清掉 ID 重开一个，别让这一轮白扫。 */
-  private async openScanWindow(uid: string, classroomId: string, poolId: string,
-    code: string, sessionId: string): Promise<CloudScanWindow | null> {
-    let current = sessionId;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        if (current.length === 0) {
-          return await CloudClient.shared().startScanWindow(uid, classroomId, poolId, code);
-        }
-        return await CloudClient.shared().pushScanWindow(uid, current, code);
       } catch (error) {
-        hilog.warn(0x0000, 'Hyacinthus', 'window upload failed(%{public}d): %{public}s',
-          attempt, (error as Error).message);
-        current = '';
+        hilog.warn(0x0000, 'Hyacinthus', 'local join failed: %{public}s', (error as Error).message);
+        this.statusText = '';
+        promptAction.showToast({ message: '签到失败，请对准屏幕重试' });
+      } finally {
+        this.busy = false;
       }
     }
-    return null;
-  }
-
-  /** 等云端签完这一轮；最多 3.2 秒，避免拖过二维码有效期。 */
-  private async pollScanWindow(uid: string, start: CloudScanWindow): Promise<CloudScanWindow> {
-    let current: CloudScanWindow = start;
-    for (let i = 0; i < 8; i++) {
-      if (current.expiresInMs <= 0 || !current.running) {
-        break;
-      }
-      await new Promise<void>((resolve) => setTimeout(() => resolve(), 400));
-      try {
-        current = await CloudClient.shared().scanWindow(uid, current.sessionId);
-      } catch (error) {
-        break;
-      }
-    }
-    return current;
-  }
-
-  /** 云端已为该账号签到，补取课堂 entry 后进入。 */
-  private async enterAfterCloudCheckin(lesson: Lesson, account: Account): Promise<void> {
-    try {
-      const entry = await YktApi.shared().checkin(lesson.id, account);
-      this.store.entries.set(lesson.id, entry);
-      router.pushUrl({ url: 'pages/LessonPage', params: { lessonId: lesson.id } });
-    } catch (error) {
-      promptAction.showToast({ message: '已签到，请重新进入课堂' });
-    }
+    promptAction.showToast({ message: '签到未完成，可重新点击进入课堂' });
   }
 
   // ---------------- 手机号登录（短信 / 密码） ----------------
@@ -862,7 +611,6 @@ struct Index {
         this.lessonsAccount = '';
         this.refreshSignState();
         this.refreshLessons();
-        this.ensureCloudConsent();
         promptAction.showToast({ message: '登录成功' });
       }).catch((error: Error) => {
         this.loginBusy = false;
@@ -941,7 +689,6 @@ struct Index {
           this.lessonsAccount = '';
           this.refreshSignState();
           this.refreshLessons();
-          this.ensureCloudConsent();
           promptAction.showToast({ message: '登录成功' });
         }).catch((error: Error) => {
           // 保存失败（例如密钥库异常）不能静默：否则扫码后界面毫无反应。
